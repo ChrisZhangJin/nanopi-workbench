@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# wb-start.sh — 启动 / 停止一次真实的 workbench E/V 常驻运行（resident_setup.py 的薄封装）
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP="$SCRIPT_DIR/resident_setup.py"
+FIXTURES="$SCRIPT_DIR/fixtures"
+RUNS_DIR="${WB_RUNS_DIR:-$SCRIPT_DIR/../../workbench-runs}"
+HOST="${WB_HOST:-127.0.0.1}"
+IMAGE="python:3.11-slim"
+NAME_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
+
+# 安全: 不让外部的 webhook / 管理员 token 进入运行环境
+unset WB_LARK_WEBHOOK_URL WB_ADMIN_TOKEN
+
+usage() {
+  cat <<'EOF'
+用法:
+  ./wb-start.sh <任务名>         启动一次 E/V 运行（固件: fixtures/<任务名>/）
+  ./wb-start.sh stop <任务名>    停止该任务的运行进程（数据保留）
+  ./wb-start.sh -h               显示本帮助
+
+启动后直接运行（绝对路径，任意目录均可）:
+  <根目录>/E/run.sh   终端 1（E）
+  <根目录>/V/run.sh   终端 2（V）
+
+环境变量:
+  WB_HOST       服务绑定与 URL 的主机（默认 127.0.0.1；局域网访问时设为本机局域网地址）
+  WB_RUNS_DIR   运行根目录（默认仓库同级目录 workbench-runs）
+  WB_MODEL_E    E 终端的 nanopi --model（可选）
+  WB_MODEL_V    V 终端的 nanopi --model（可选）
+
+任务名须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$
+EOF
+}
+
+die() {
+  echo "错误: $*" >&2
+  exit 1
+}
+
+check_name() {
+  [[ "$1" =~ $NAME_RE ]] || die "任务名非法: '$1'（须匹配 ^[a-z0-9][a-z0-9_-]{0,63}\$）"
+}
+
+# 输出 任务 <name> 下仍在运行（存在 pids 文件）的根目录，取最新的一个；没有则返回 1
+active_root() {
+  local name="$1" d base found=()
+  shopt -s nullglob
+  for d in "$RUNS_DIR"/*; do
+    base="$(basename "$d")"
+    if [[ "$base" =~ ^${name}(-[0-9]{8}-[0-9]{6})?$ ]] && [[ -f "$d/pids" ]]; then
+      found+=("$d")
+    fi
+  done
+  shopt -u nullglob
+  (( ${#found[@]} > 0 )) || return 1
+  printf '%s\n' "${found[@]}" | sort | tail -n 1
+}
+
+do_start() {
+  local name="$1"
+  check_name "$name"
+
+  command -v python3 >/dev/null 2>&1 || die "未找到 python3"
+  [[ -f "$SETUP" ]] || die "找不到 $SETUP"
+  command -v nanopi >/dev/null 2>&1 || die "未在 PATH 中找到 nanopi"
+
+  # 固件校验: 缺失项逐项说明
+  local fx="$FIXTURES/$name"
+  [[ -d "$fx" ]] || die "固件不存在: $fx（请创建 fixtures/$name/，含 TASK.md、fixture.json、repo/）"
+  local missing=()
+  [[ -f "$fx/TASK.md" ]] || missing+=("TASK.md")
+  [[ -f "$fx/fixture.json" ]] || missing+=("fixture.json")
+  [[ -d "$fx/repo" ]] || missing+=("repo/")
+  if (( ${#missing[@]} > 0 )); then
+    die "固件 $name 缺少: ${missing[*]}"
+  fi
+  local verr=""
+  if ! verr="$(cd "$SCRIPT_DIR" && python3 -B -c '
+import sys, codetask
+try:
+    codetask.load_fixture(sys.argv[1])
+except Exception as e:
+    print(e)
+    sys.exit(1)' "$name" 2>&1)"; then
+    die "固件校验失败 ($name): $verr"
+  fi
+
+  # docker 与本地镜像（不会拉取）
+  if ! (cd "$SCRIPT_DIR" && python3 -B -c 'import sys, runner_code
+sys.exit(0 if runner_code.docker_available() else 1)' >/dev/null 2>&1); then
+    die "docker 不可用，或镜像 $IMAGE 不在本地（脚本不会拉取镜像；请先 docker info / docker image inspect $IMAGE）"
+  fi
+
+  mkdir -p "$RUNS_DIR"
+  RUNS_DIR="$(cd "$RUNS_DIR" && pwd)"
+  local act=""
+  if act="$(active_root "$name")"; then
+    die "任务 $name 已有运行在 $act；请先停止: ./wb-start.sh stop $name"
+  fi
+
+  local root="$RUNS_DIR/$name"
+  if [[ -e "$root" ]]; then
+    # 旧运行已停止: 使用带时间戳的新目录，不复用旧账本
+    root="$RUNS_DIR/$name-$(date +%Y%m%d-%H%M%S)"
+    [[ -e "$root" ]] && die "目录已存在: $root，请稍后重试"
+    echo "注意: $RUNS_DIR/$name 为已停止的旧运行，本次使用新目录（不复用旧账本）: $root"
+  fi
+
+  local args=(--root "$root" --host "$HOST" --fixture "$name" --workflow flywheel-v1)
+  if [[ -n "${WB_MODEL_E:-}" ]]; then args+=(--model-e "$WB_MODEL_E"); fi
+  if [[ -n "${WB_MODEL_V:-}" ]]; then args+=(--model-v "$WB_MODEL_V"); fi
+
+  local out=""
+  if ! out="$(cd "$SCRIPT_DIR" && python3 -B "$SETUP" "${args[@]}" 2>&1)"; then
+    echo "$out" >&2
+    die "resident_setup.py 启动失败（输出见上）"
+  fi
+
+  local dash launch_e launch_v
+  dash="$(sed -n 's/^dashboard: *//p' <<<"$out")"
+  launch_e="$(awk '/^launch E/ {getline; sub(/^ +/, ""); print; exit}' <<<"$out")"
+  launch_v="$(awk '/^launch V/ {getline; sub(/^ +/, ""); print; exit}' <<<"$out")"
+  if [[ -z "$dash" || -z "$launch_e" || -z "$launch_v" ]]; then
+    die "无法从 resident_setup.py 输出解析启动命令；请检查 $root"
+  fi
+
+  printf '#!/usr/bin/env bash\n%s\n' "$launch_e" > "$root/E/run.sh"
+  printf '#!/usr/bin/env bash\n%s\n' "$launch_v" > "$root/V/run.sh"
+  chmod 755 "$root/E/run.sh" "$root/V/run.sh"
+
+  echo "已启动: 任务 $name  根目录 $root"
+  echo "终端 1 (E): $root/E/run.sh"
+  echo "终端 2 (V): $root/V/run.sh"
+  echo "Dashboard: $dash"
+  echo "观察者 token: 运行 cat $root/observer.token 获取（脚本不打印 token 值）"
+  grep '^WARNING' <<<"$out" || true
+  echo "停止: ./wb-start.sh stop $name"
+}
+
+do_stop() {
+  local name="$1"
+  check_name "$name"
+  local act=""
+  act="$(active_root "$name")" || die "任务 $name 没有运行中的记录（无 pids 文件），无需停止；运行目录: $RUNS_DIR/$name"
+  python3 -B "$SETUP" --stop "$act"
+}
+
+case "${1:-}" in
+  -h|--help)
+    usage
+    exit 0
+    ;;
+  "")
+    usage >&2
+    exit 2
+    ;;
+  stop)
+    [[ $# -eq 2 ]] || die "用法: ./wb-start.sh stop <任务名>"
+    do_stop "$2"
+    ;;
+  *)
+    [[ $# -eq 1 ]] || die "用法: ./wb-start.sh <任务名>（或 stop <任务名> / -h）"
+    do_start "$1"
+    ;;
+esac

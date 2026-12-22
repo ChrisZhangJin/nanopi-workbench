@@ -1,0 +1,56 @@
+diff --git a/durafmt/core.py b/durafmt/core.py
+index 0b3d259..78c4fd1 100644
+--- a/durafmt/core.py
++++ b/durafmt/core.py
+@@ -1,26 +1,46 @@
+ """Duration helpers. See TASK.md for the specification."""
++import re
+ 
+ UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
++_PART = re.compile(r"(\d+)([dhms])", re.IGNORECASE)
++
++
++def _check(seconds):
++    if seconds < 0:
++        raise ValueError("duration must not be negative")
+ 
+ 
+ def humanize(seconds):
+     """Format whole seconds as e.g. '1h 1m 1s'."""
++    _check(seconds)
+     days, rest = divmod(seconds, 86400)
+     hours, rest = divmod(rest, 3600)
+     minutes, secs = divmod(rest, 60)
+-    return f"{days}d {hours}h {minutes}m {secs}s"
++    parts = [f"{n}{u}" for n, u in ((days, "d"), (hours, "h"), (minutes, "m"), (secs, "s")) if n]
++    return " ".join(parts) or "0s"
+ 
+ 
+ def parse_duration(text):
+     """Total seconds of a text such as '1h 30m'."""
+-    total = 0
+-    for part in text.split(" "):
+-        total += int(part[:-1]) * UNITS[part[-1]]
++    pos, total, text = 0, 0, text.strip()
++    if not text:
++        raise ValueError("empty duration")
++    while pos < len(text):
++        m = _PART.match(text, pos)
++        if not m:
++            raise ValueError(f"bad duration at {pos}: {text!r}")
++        total += int(m.group(1)) * UNITS[m.group(2).lower()]
++        pos = m.end()
++        while pos < len(text) and text[pos].isspace():
++            pos += 1
+     return total
+ 
+ 
+ def short_clock(seconds):
+     """Format whole seconds as a clock, e.g. '1:02:05'."""
++    _check(seconds)
+     hours, rest = divmod(seconds, 3600)
+     minutes, secs = divmod(rest, 60)
+-    return f"{hours}:{minutes}:{secs}"
++    if hours:
++        return f"{hours}:{minutes:02d}:{secs:02d}"
++    return f"{minutes:02d}:{secs:02d}"

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.nanopi/
+gsd-2/
+*.sqlite*
+*.token
+*.env
+*.log
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp

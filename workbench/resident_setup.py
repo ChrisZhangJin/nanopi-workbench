@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Set up one resident E/V code run for two nanopi TUIs with [[watch]] sidecars. Does NOT launch nanopi.
+
+Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $WB_HOST] [--fixture textstats]
+                                     [--max-candidates 3] [--workflow flywheel-v1] [--model-e NAME] [--model-v NAME] [--nanopi-bin nanopi]
+  - starts workbench.py (or reuses --url with WB_ADMIN_TOKEN set) and creates one `code` run
+    with human_gate=v_relay: the human answers adopt/reject in V's TUI and V records it (relayed, unverified)
+  - --workflow flywheel-v1: the run follows the flywheel workflow (E plan_ready before each candidate, V strategy/
+    criteria and a public verdict summary); the workflow name is printed in the summary
+  - --host HOST: bind address of the started server AND the host used in WB_URL, the runner and the dashboard URL
+    (default $WB_HOST, else 127.0.0.1). For LAN access pass the machine's concrete LAN IPv4 or hostname (plain, no scheme/port).
+    0.0.0.0 is refused (clients cannot connect to it). A non-loopback host prints a warning: tokens travel in
+    plaintext HTTP on the LAN. Ignored with --url.
+  - ROOT/env/E.env, ROOT/env/V.env (mode 600): WB_URL, WB_TOKEN (role), WB_WATCH_TOKEN (watch), PATH
+  - ROOT/observer.token (mode 600): the dashboard observer token
+  - ROOT/E/.nanopi/config.toml, ROOT/V/.nanopi/config.toml: one [[watch]] each (wb inbox --watch)
+  - starts the scripted runner loop (worker.py runner) in the background
+  - ROOT/pids (JSON) records the started processes for --stop
+  - prints the two TUI launch commands, the trust step, the dashboard URL and the observer token location.
+  Token values are never printed.
+Stop:   python3 -B resident_setup.py --stop ROOT
+Internal: --runner-loop ROOT (background runner loop, started by setup).
+
+Watch contract (nanopi 0.19.3): name [a-z0-9_-]{1,32} not "all"; interval 5s..1h (default 30s); timeout <= 60s;
+notify is required and may only use {count}, {new}, {name}; the command runs with `sh -c` in the session cwd.
+Watches in a project's .nanopi/config.toml run only when the project is trusted (`-a` per run, or a saved decision).
+"""
+import argparse, ipaddress, json, os, re, secrets, shlex, signal, subprocess, sys, time
+from workbench import WORKFLOWS, call
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WB = os.path.join(HERE, "wb")
+WORKER = os.path.join(HERE, "worker.py")
+SKILL = os.path.join(HERE, "skill", "workbench")
+SERVER = os.path.join(HERE, "workbench.py")
+RUNNER_INTERVAL = 2
+WATCH_INTERVAL = "30s"
+WATCH_NOTIFY = "Workbench has {count} new work item(s); run `wb next`."
+KEEP_OUT = ("WB_ADMIN_TOKEN",)
+SCRUB_NANOPI = ("NANOPI_AGENT_ID", "NANOPI_PARENT_PID", "NANOPI_ROLE", "NANOPI_BRIEF", "WB_ADMIN_TOKEN")
+
+
+def write_private(path, text):
+    """Create/overwrite a file readable only by its owner (mode 600)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)
+
+
+def watch_toml(wb_watch_token_var_cmd):
+    """One valid [[watch]] block; strings as JSON (valid TOML basic strings)."""
+    return (
+        "[[watch]]\n"
+        f"name     = \"workbench\"\n"
+        f"command  = {json.dumps(wb_watch_token_var_cmd)}\n"
+        f"interval = \"{WATCH_INTERVAL}\"\n"
+        f"timeout  = \"10s\"\n"
+        f"cooldown = \"60s\"\n"
+        f"max_notices_per_hour = 20\n"
+        f"notify   = {json.dumps(WATCH_NOTIFY)}\n"
+    )
+
+
+def proc_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return None
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def scrubbed_env(extra):
+    """Inherited env minus WB_* and NANOPI_* agent variables, plus the given vars."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WB_") and not k.startswith("NANOPI_")}
+    env.update(extra)
+    return env
+
+
+def runner_loop(root):
+    """Background runner: repeatedly run the scripted runner pass (worker.py runner) through wb with the runner token."""
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        out = subprocess.run([sys.executable, "-B", WORKER, "runner"], capture_output=True, text=True,
+                             env=os.environ)
+        if out.returncode:
+            print(f"runner pass failed ({out.returncode}): {out.stderr.strip()[:300]}", flush=True)
+        time.sleep(RUNNER_INTERVAL)
+
+
+HOST_LABEL = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
+
+
+def check_host(host):
+    """Return an error message for an unusable --host, else None. Plain IPv4 address or hostname only."""
+    if re.fullmatch(r"[0-9.]+", host):
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return f"--host {host!r} is not a valid IPv4 address"
+        if ip.is_unspecified:
+            return ("--host 0.0.0.0 is refused: it is a bind-all address that clients cannot connect to. "
+                    "Pass the concrete LAN IP of this machine (e.g. --host \"$WB_HOST\")")
+        return None
+    if len(host) > 253 or not all(HOST_LABEL.match(part) for part in host.split(".")):
+        return f"--host {host!r} must be a plain IPv4 address or hostname (no scheme, port or path)"
+    return None
+
+
+def is_loopback(host):
+    return host == "localhost" or host.startswith("127.")
+
+
+def setup(args):
+    root = os.path.abspath(args.root)
+    if os.path.exists(os.path.join(root, "pids")):
+        sys.exit(f"{root} already has a resident setup (pids file). Stop it first: "
+                 f"python3 -B {__file__} --stop {root}")
+    if not args.url:
+        problem = check_host(args.host)
+        if problem:
+            sys.exit(problem)
+    fixture = os.path.join(HERE, "fixtures", args.fixture)
+    if not os.path.isdir(fixture):
+        sys.exit(f"unknown fixture: {args.fixture}")
+    if args.workflow and args.workflow not in WORKFLOWS:
+        sys.exit(f"unknown workflow: {args.workflow} (known: {', '.join(WORKFLOWS)})")
+    for d in ("env", "E", "V"):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
+    os.chmod(os.path.join(root, "env"), 0o700)
+
+    if args.url:
+        admin = os.environ.get("WB_ADMIN_TOKEN", "")
+        if not admin:
+            sys.exit("--url needs WB_ADMIN_TOKEN in the environment (used only for POST /runs)")
+        base, server, server_pid = args.url.rstrip("/"), None, None
+    else:
+        admin = secrets.token_hex(16)
+        server = subprocess.Popen([sys.executable, "-B", SERVER, os.path.join(root, "ledger.sqlite"), str(args.port), args.host],
+                                  stdout=subprocess.PIPE, stderr=open(os.path.join(root, "server.log"), "w"),
+                                  text=True, cwd=HERE, start_new_session=True,
+                                  env={**os.environ, "WB_ADMIN_TOKEN": admin})
+        port = server.stdout.readline().strip()
+        if not port.isdigit():
+            server.kill()
+            sys.exit(f"workbench server did not start; see {os.path.join(root, 'server.log')}")
+        base, server_pid = f"http://{args.host}:{port}", server.pid
+
+    runner = None
+    try:
+        created = call(base, "POST", "/runs",
+                       {"kind": "code", "fixture": args.fixture, "max_candidates": args.max_candidates,
+                        "human_gate": "v_relay",
+                        **({"workflow": args.workflow} if args.workflow else {})}, token=admin)
+        run_id, tokens, watch = created["run_id"], created["tokens"], created["watch_tokens"]
+        observer = created["observer_token"]
+
+        path_value = f"{HERE}{os.pathsep}{os.environ.get('PATH', '')}"  # expanded now: readable without a shell
+        for role in ("E", "V"):
+            write_private(os.path.join(root, "env", f"{role}.env"),
+                          f"WB_URL={shlex.quote(base)}\n"
+                          f"WB_TOKEN={shlex.quote(tokens[role])}\n"
+                          f"WB_WATCH_TOKEN={shlex.quote(watch[role])}\n"
+                          f"PATH={shlex.quote(path_value)}\n")
+            workdir = os.path.join(root, role, ".nanopi")
+            os.makedirs(workdir, exist_ok=True)
+            with open(os.path.join(workdir, "config.toml"), "w") as f:
+                # the watch token is read from the env file at launch; the command only names it
+                f.write(watch_toml(f"WB_TOKEN=$WB_WATCH_TOKEN {shlex.quote(WB)} inbox --watch"))
+        write_private(os.path.join(root, "observer.token"), observer + "\n")
+
+        runner_env = scrubbed_env({"WB_URL": base, "WB_TOKEN": tokens["runner"]})
+        runner = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--runner-loop", root],
+                                  stdin=subprocess.DEVNULL, stdout=open(os.path.join(root, "runner.log"), "w"),
+                                  stderr=subprocess.STDOUT, env=runner_env, start_new_session=True)
+        with open(os.path.join(root, "pids"), "w") as f:
+            json.dump({"url": base, "run": run_id, "server": server_pid, "runner": runner.pid,
+                       "started_by_setup": server_pid is not None}, f, indent=2)
+    except Exception:
+        for p in (runner, server):
+            if p is not None and p.poll() is None:
+                p.kill()
+        raise
+
+    def launch(role, model):
+        cmd = (f"cd {shlex.quote(os.path.join(root, role))} && set -a && . {shlex.quote(os.path.join(root, 'env', role + '.env'))} "
+               f"&& set +a && unset {' '.join(SCRUB_NANOPI)} && "
+               f"{args.nanopi_bin} -a --skill {shlex.quote(SKILL)} -S -C")
+        return cmd + (f" --model {shlex.quote(model)}" if model else "")
+
+    print(f"run {run_id}  root {root}  url {base}" + (f"  workflow {args.workflow}" if args.workflow else ""))
+    print(f"env files:  {root}/env/E.env, {root}/env/V.env (mode 600)")
+    print(f"workdirs:   {root}/E, {root}/V (each .nanopi/config.toml with one [[watch]])")
+    print(f"runner:     pid {runner.pid} (log {root}/runner.log)")
+    print()
+    print("launch E (terminal 1):")
+    print("  " + launch("E", args.model_e))
+    print("launch V (terminal 2):")
+    print("  " + launch("V", args.model_v))
+    print()
+    print("trust: the launch uses -a, which trusts this project's .nanopi/ for that run only, so the watch runs.")
+    print("       To trust it permanently, see the trust section of the nanopi README (saved under ~/.nanopi/trust/).")
+    print(f"dashboard:  {base}/ui")
+    print("人工决定：候选到达 awaiting_decision 后，在 V 的 TUI 里回答“采纳”或“驳回+原因”（记录为由 V 转述）。")
+    if not args.url and not is_loopback(args.host):
+        print(f"WARNING: server bound to {args.host}: tokens travel in plaintext HTTP on the LAN; use only on a trusted network.")
+    print(f"observer token: {root}/observer.token (mode 600) - paste it into the page")
+    print(f"stop:       python3 -B {os.path.abspath(__file__)} --stop {root}")
+    return 0
+
+
+def stop(root):
+    root = os.path.abspath(root)
+    path = os.path.join(root, "pids")
+    if not os.path.exists(path):
+        sys.exit(f"no pids file in {root}: nothing to stop")
+    with open(path) as f:
+        pids = json.load(f)
+    targets = [("runner", pids.get("runner"), "--runner-loop"), ("server", pids.get("server"), SERVER)]
+    for name, pid, marker in targets:
+        if not pid or not alive(pid):
+            continue
+        cmd = proc_cmdline(pid) or ""
+        if marker not in cmd:
+            print(f"skip {name} pid {pid}: not our process")
+            continue
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(50):
+            if not alive(pid):
+                break
+            time.sleep(0.1)
+        if alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        print(f"stopped {name} pid {pid}")
+    os.remove(path)
+    print("resident setup stopped (run data kept in " + root + ")")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root", help="setup directory (created)")
+    ap.add_argument("--port", type=int, default=0, help="server port (0 = ephemeral)")
+    ap.add_argument("--host", default=os.environ.get("WB_HOST") or "127.0.0.1", metavar="$WB_HOST",
+                    help="bind address and URL host for the started server (default $WB_HOST, else 127.0.0.1; "
+                         "IPv4/hostname, not 0.0.0.0; non-loopback = plaintext HTTP on the LAN; ignored with --url)")
+    ap.add_argument("--url", default=None, help="reuse a running workbench server (needs WB_ADMIN_TOKEN)")
+    ap.add_argument("--fixture", default="textstats")
+    ap.add_argument("--max-candidates", type=int, default=3)
+    ap.add_argument("--workflow", default=None, help="opt-in workflow for the code run (e.g. flywheel-v1)")
+    ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
+    ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
+    ap.add_argument("--nanopi-bin", default="nanopi")
+    ap.add_argument("--stop", metavar="ROOT", help="stop the processes of a setup")
+    ap.add_argument("--runner-loop", metavar="ROOT", help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    if args.runner_loop:
+        runner_loop(args.runner_loop)
+        return 0
+    if args.stop:
+        return stop(args.stop)
+    if not args.root:
+        ap.error("--root DIR is required")
+    return setup(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

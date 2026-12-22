@@ -1,0 +1,17 @@
+diff --git a/textstats/core.py b/textstats/core.py
+index 88edc9f..433d3ca 100644
+--- a/textstats/core.py
++++ b/textstats/core.py
+@@ -1,10 +1,11 @@
+ """Word statistics for plain text. See TASK.md for the specification."""
++import re
+ from collections import Counter
+ 
+ 
+ def words(text):
+     """Return the lowercased words of text, in order."""
+-    return text.lower().split(" ")
++    return re.findall(r"[a-z0-9]+", text.lower())
+ 
+ 
+ def word_count(text):

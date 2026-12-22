@@ -1,0 +1,1375 @@
+#!/usr/bin/env python3
+"""Loopback pull-inbox workbench: SQLite ledger, role-scoped tokens, per-role inbox.
+
+The server never launches or pushes to agents. Clients pull GET /inbox, act, then POST /ack.
+Usage: WB_ADMIN_TOKEN=... python3 workbench.py <db_path> [port]   (port 0 = ephemeral; printed on stdout)
+"""
+import hashlib, hmac, json, os, re, sqlite3, sys, threading, time, uuid
+from urllib.parse import urlsplit, quote
+from urllib.request import build_opener, HTTPRedirectHandler
+import codetask
+import runner_code
+from codetask import PatchError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+ROLES = ("E", "V", "runner", "human")
+# role -> scopes carried by its per-run token. "read_all" implies every read_* scope.
+SCOPES = {
+    "E": {"read_public", "submit_candidate", "say", "read_inbox_summary"},
+    "V": {"read_public", "read_private", "freeze_acceptance", "submit_verdict", "say", "read_inbox_summary"},
+    # V also gets RELAY_SCOPE, added by _auth only for runs created with human_gate
+    "runner": {"read_public", "read_private", "read_candidate", "submit_evidence", "read_inbox_summary"},
+    "human": {"read_all", "say"},
+}
+# watch token (per agent role, sidecar only): the inbox summary and nothing else
+WATCH_SCOPES = {"read_inbox_summary"}
+# observer token (one per run, for the human-facing dashboard): read-only; reveal_private is the ONLY way to
+# get private/holdout content, and only when the request explicitly asks ?reveal=1 (dashboard endpoints).
+OBSERVER_SCOPES = {"read_public", "reveal_private"}
+# transition -> (states it may start from, role allowed, scope required)
+RULES = {
+    "acceptance_frozen": (("new",), "V", "freeze_acceptance"),
+    "plan_ready": (("acceptance_frozen", "verdict_fail", "decision_rejected"), "E", "submit_candidate"),  # workflow only
+    "candidate_ready": (("acceptance_frozen", "verdict_fail", "plan_ready", "decision_rejected"), "E",
+                        "submit_candidate"),
+    "evidence_ready": (("candidate_ready",), "runner", "submit_evidence"),
+    "verdict": (("evidence_ready",), "V", "submit_verdict"),
+    # gated code runs only: V relays what the human answered in V's TUI. The server cannot verify the human.
+    "human_decision": (("awaiting_decision",), "V", "relay_human_decision"),
+}
+HUMAN_GATES = ("v_relay",)
+RELAY_SCOPE = "relay_human_decision"
+RELAY_LABEL = "由 V 转述的人工决定（服务器无法核实是否出自本人）"
+DECISION_EVENTS = ("adopted", "rejected", "decision_rejected")
+# payload hints returned by /next (short, for agents); {n} is the next attempt number
+HINTS = {
+    "acceptance_frozen": '{"public":{...},"private":{...}}',
+    "candidate_ready": '{"attempt":{n},"candidate":{"operation":"add","a":INT,"b":INT}}',
+    "evidence_ready": '{"result":N,"exit_code":0}',
+    "verdict": '{"verdict":"pass"|"fail","result":N}',
+    "plan_ready": '{"attempt":{n},"plan":{"hypothesis":S,"approach":S,"verification":S,"changes":S},"evidence_seq":INT}',
+}
+# code runs (kind "code"): same RULES, different payloads
+CODE_HINTS = {
+    "acceptance_frozen": '{"public":{"files":{PATH:TEXT}},"private":{"files":{PATH:TEXT}},"pass_rule":"all suites pass"}',
+    "candidate_ready": 'use `wb checkout DIR`, edit, then `wb submit-patch DIR --key KEY --attempt {n}`',
+    "evidence_ready": '{"status":"ok"|"inconclusive"|"patch_rejected","candidate_sha256":H,'
+                      '"suites":{"public":{...},"holdout":{...}}}',
+    "verdict": '{"verdict":"pass"|"fail","reasons":[...]}  (pass_rule: every suite exit_code 0)',
+    "plan_ready": '{"attempt":{n},"plan":{"hypothesis":S,"approach":S,"verification":S,"changes":S},"evidence_seq":INT}'
+                  '  (changes and evidence_seq required when attempt > 1)',
+    "human_decision": '{"decision":"adopt"|"reject","reason":"驳回时必填","human_reply":"人的原话",'
+                      '"candidate_sha256":"{sha}"}  (仅在人于本 TUI 中回答之后提交)',
+}
+SUITES = ("public", "holdout")
+# bounded Lark retries per handoff notice (exponential backoff from 60 s); after that it stays `failed`, visible
+HANDOFF_MAX_TRIES = 5
+# opt-in versioned workflows (code runs only). Registry file workflow/<id>.json; contracts in workflow/contracts/.
+WORKFLOW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow")
+WORKFLOWS = ("flywheel-v1",)
+# fields of a public suite result E may see; the holdout is reduced to {passed, run, failed}
+E_SUITE_FIELDS = ("status", "exit_code", "run", "failures", "errors", "skipped", "duration_s", "timed_out",
+                  "output_sha256", "output_bytes", "output_tail", "reason")
+# verdict_fail feedback for E: public-safe summary only (no holdout names, output, hashes or V's reasons)
+FEEDBACK_PUBLIC = ("exit_code", "run", "failures", "errors", "output_tail")
+# event kind -> role whose inbox receives the work item, written in the same commit as the event
+NEXT = {"task_submitted": "V", "acceptance_frozen": "E", "candidate_ready": "runner",
+        "evidence_ready": "V", "verdict_fail": "E", "plan_ready": "E", "decision_rejected": "E"}
+NO_INBOX = {"plan_ready"}  # no inbox item: E keeps its acceptance_frozen/verdict_fail item until its candidate
+PLAN_FIELDS = ("hypothesis", "approach", "verification", "changes")
+# (role, run state) -> workflow node whose contract is served by /next (workflow runs only)
+CONTRACT_STEPS = {("E", "acceptance_frozen"): "E2", ("E", "verdict_fail"): "E2", ("E", "plan_ready"): "E3",
+                  ("E", "decision_rejected"): "E2",
+                  ("V", "new"): "V2", ("V", "evidence_ready"): "V4", ("runner", "candidate_ready"): "V3"}
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task TEXT NOT NULL, state TEXT NOT NULL,
+  acceptance_public TEXT, acceptance_private TEXT, candidates INTEGER NOT NULL DEFAULT 0,
+  max_candidates INTEGER NOT NULL, created REAL NOT NULL, kind TEXT NOT NULL DEFAULT 'toy', spec TEXT);
+CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  kind TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS inbox(id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  role TEXT NOT NULL, event_seq INTEGER NOT NULL, kind TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0,
+  info INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY, run_id TEXT NOT NULL, role TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'role');
+CREATE TABLE IF NOT EXISTS idem(run_id TEXT NOT NULL, role TEXT NOT NULL, key TEXT NOT NULL,
+  fingerprint TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(run_id, role, key));
+CREATE TABLE IF NOT EXISTS handoff_outbox(event_seq INTEGER PRIMARY KEY, run_id TEXT NOT NULL,
+  verdict TEXT NOT NULL, attempts INTEGER NOT NULL, reason TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
+  next_try REAL NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS activity(run_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
+  at REAL NOT NULL);
+"""
+
+
+class WBError(ValueError):
+    def __init__(self, code, msg):
+        super().__init__(msg)
+        self.code = code
+
+
+def load_workflow(name):
+    """Registry + every contract file it names. sha256 covers the registry bytes and each contract (path, bytes)
+    in sorted path order, so any edit to the workflow files changes the hash frozen at run creation."""
+    if not isinstance(name, str) or name not in WORKFLOWS:
+        raise WBError(400, f"unknown workflow {name!r}")
+    try:
+        with open(os.path.join(WORKFLOW_DIR, f"{name}.json"), "rb") as f:
+            raw = f.read()
+        reg = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError) as e:
+        raise WBError(500, f"workflow registry {name} unreadable: {e}")
+    if reg.get("id") != name or type(reg.get("version")) is not int:
+        raise WBError(500, f"workflow registry {name} has a bad id or version")
+    contracts = {}
+    for node in reg.get("nodes", []):
+        path = node.get("contract")
+        if path is not None and path not in contracts:
+            try:
+                with open(os.path.join(WORKFLOW_DIR, path), "rb") as f:
+                    contracts[path] = f.read()
+            except OSError as e:
+                raise WBError(500, f"workflow contract {path} unreadable: {e}")
+    h = hashlib.sha256(raw)
+    for path in sorted(contracts):
+        h.update(path.encode() + b"\0" + contracts[path] + b"\0")
+    return {"id": name, "version": reg["version"], "nodes": reg.get("nodes", []), "edges": reg.get("edges", []),
+            "sha256": h.hexdigest(), "contracts": {p: b.decode("utf-8") for p, b in contracts.items()}}
+
+
+def can(scopes, scope):
+    return scope in scopes or (scope.startswith("read_") and "read_all" in scopes)
+
+
+class Ledger:
+    def __init__(self, path, admin_token="", notifications=False):
+        self.notifications = notifications
+        self.admin_token = admin_token
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        self.db.executescript(SCHEMA)
+        if "info" not in [c[1] for c in self.db.execute("PRAGMA table_info(inbox)")]:  # pre-chat-item DBs
+            self.db.execute("ALTER TABLE inbox ADD COLUMN info INTEGER NOT NULL DEFAULT 0")
+        if "kind" not in [c[1] for c in self.db.execute("PRAGMA table_info(tokens)")]:  # pre-watch-token DBs
+            self.db.execute("ALTER TABLE tokens ADD COLUMN kind TEXT NOT NULL DEFAULT 'role'")
+        run_cols = [c[1] for c in self.db.execute("PRAGMA table_info(runs)")]
+        if "kind" not in run_cols:  # pre-code-task DBs: every old run is a toy run
+            self.db.execute("ALTER TABLE runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'toy'")
+        if "spec" not in run_cols:
+            self.db.execute("ALTER TABLE runs ADD COLUMN spec TEXT")
+        if "workflow" not in run_cols:  # pre-workflow DBs: NULL = plain run, unchanged behaviour
+            self.db.execute("ALTER TABLE runs ADD COLUMN workflow TEXT")
+        if "human_gate" not in run_cols:  # pre-gate DBs: NULL = awaiting_decision stays terminal
+            self.db.execute("ALTER TABLE runs ADD COLUMN human_gate TEXT")
+        if "created" not in [c[1] for c in self.db.execute("PRAGMA table_info(handoff_outbox)")]:
+            # pre-diagnostics outbox rows get created=0 and are never shown as a time (no backfill is sent)
+            self.db.execute("ALTER TABLE handoff_outbox ADD COLUMN created REAL NOT NULL DEFAULT 0")
+        self.db.commit()
+
+    def outbox_status(self):
+        """Safe handoff counters for the operator: counts only, no URLs, tokens, reasons or run contents."""
+        out = {"pending": 0, "sent": 0, "failed": 0}
+        for r in self.db.execute("SELECT sent, tries FROM handoff_outbox").fetchall():
+            if r["sent"]:
+                out["sent"] += 1
+            elif r["tries"] >= HANDOFF_MAX_TRIES:
+                out["failed"] += 1
+            else:
+                out["pending"] += 1
+        return {**out, "enabled": bool(self.notifications), "max_tries": HANDOFF_MAX_TRIES}
+
+    def close(self):
+        self.db.close()
+
+    def _auth(self, token, watch_ok=False, mutating=False):
+        """Map a run-scoped token to (run, role, scopes). The server decides the actor, never the caller.
+        Watch tokens are refused everywhere except the inbox summary (watch_ok=True). Observer tokens are
+        read-only: refused on every mutating route (all POSTs and GET /next)."""
+        r = self.db.execute("SELECT run_id, role, kind FROM tokens WHERE token=?", (token or "",)).fetchone()
+        if r is None:
+            raise WBError(401, "invalid or missing token")
+        if r["kind"] == "watch":
+            if not watch_ok:
+                raise WBError(403, "watch token may only read the inbox summary")
+            return r["run_id"], r["role"], WATCH_SCOPES
+        if r["kind"] == "observer":
+            if mutating:
+                raise WBError(403, "observer token is read-only")
+            return r["run_id"], "observer", OBSERVER_SCOPES
+        scopes = SCOPES[r["role"]]
+        if r["role"] == "V" and self._row(r["run_id"])["human_gate"]:
+            scopes = scopes | {RELAY_SCOPE}
+        return r["run_id"], r["role"], scopes
+
+    def _row(self, run):
+        return self.db.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
+
+    def _event(self, run, kind, actor, payload):
+        cur = self.db.execute("INSERT INTO events(run_id,kind,actor,payload,at) VALUES(?,?,?,?,?)",
+                              (run, kind, actor, json.dumps(payload, sort_keys=True), time.time()))
+        return cur.lastrowid
+
+    def _route(self, run, kind, seq):
+        if kind in NO_INBOX:
+            return
+        role = NEXT.get(kind)
+        if role:
+            self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)", (run, role, seq, kind))
+
+    def _replay(self, run, role, key, fingerprint):
+        """Return the stored result for a repeated key; None for a new key."""
+        if not isinstance(key, str) or not key:
+            raise WBError(400, "idempotency key required")
+        r = self.db.execute("SELECT fingerprint, result FROM idem WHERE run_id=? AND role=? AND key=?",
+                            (run, role, key)).fetchone()
+        if r is None:
+            return None
+        if r["fingerprint"] != fingerprint:
+            raise WBError(400, "idempotency key reused with a different request")
+        return json.loads(r["result"])
+
+    def _remember(self, run, role, key, fingerprint, result):
+        self.db.execute("INSERT INTO idem(run_id,role,key,fingerprint,result) VALUES(?,?,?,?,?)",
+                        (run, role, key, fingerprint, json.dumps(result, sort_keys=True)))
+
+    def _event_view(self, e, scopes):
+        payload = json.loads(e["payload"])
+        if not can(scopes, "read_private"):
+            if e["kind"] == "acceptance_frozen":
+                payload = {"public": payload.get("public")}  # V-private part stays hidden
+            elif e["kind"] == "evidence_ready" and "suites" in payload:
+                payload = self._evidence_for_e(payload)
+            elif e["kind"] in ("verdict_fail", "awaiting_decision") and "for_e" in payload:
+                payload = {"verdict": payload.get("verdict"), **payload["for_e"]}  # V's free text is not forwarded
+            elif e["kind"] in DECISION_EVENTS:  # E gets the reason; the verbatim reply is not forwarded
+                payload = {k: v for k, v in payload.items() if k != "human_reply"}
+        return {"seq": e["seq"], "kind": e["kind"], "actor": e["actor"], "payload": payload, "at": e["at"]}
+
+    @staticmethod
+    def _suite_for_e(name, suite):
+        """Whitelist: public suite details; holdout only pass/fail and counts (no names, output or hashes)."""
+        suite = suite if isinstance(suite, dict) else {}
+        if name == "public":
+            return {k: suite[k] for k in E_SUITE_FIELDS if k in suite}
+        num = lambda k: suite.get(k) if type(suite.get(k)) is int else 0
+        return {"passed": suite.get("status") == "ok" and suite.get("exit_code") == 0 and num("run") > 0,
+                "run": num("run"), "failed": num("failures") + num("errors")}
+
+    def _evidence_for_e(self, payload):
+        suites = payload.get("suites") or {}
+        out = {k: payload[k] for k in ("status", "reason", "candidate_sha256", "attempt", "isolation") if k in payload}
+        out["suites"] = {n: self._suite_for_e(n, suites.get(n)) for n in SUITES}
+        return out
+
+    @staticmethod
+    def _feedback_for_e(ev):
+        """What E gets with a verdict_fail: evidence status and reason, public suite {exit_code, run, failures, errors,
+        output_tail}, holdout {passed, run, failed}. Built server-side at verdict time; V's free text is not used."""
+        suites = ev.get("suites") if isinstance(ev.get("suites"), dict) else {}
+        pub = suites.get("public") if isinstance(suites.get("public"), dict) else {}
+        out = {k: ev[k] for k in ("status", "reason", "candidate_sha256", "attempt") if k in ev}
+        out["suites"] = {
+            "public": {k: pub[k] for k in FEEDBACK_PUBLIC if k in pub},
+            "holdout": Ledger._suite_for_e("holdout", suites.get("holdout")),
+        }
+        if "reason" in pub:
+            out["suites"]["public"]["reason"] = pub["reason"]
+        return out
+
+    @staticmethod
+    def _item_view(r):
+        out = {"id": r["id"], "kind": r["kind"], "event_seq": r["event_seq"], "info": bool(r["info"])}
+        if "acked" in r.keys():
+            out["acked"] = bool(r["acked"])
+        return out
+
+    def _run_view(self, r, scopes):
+        acceptance = None
+        if r["acceptance_public"] is not None:
+            acceptance = {"public": json.loads(r["acceptance_public"])}
+            if can(scopes, "read_private"):
+                acceptance["private"] = json.loads(r["acceptance_private"])
+        out = {"id": r["id"], "kind": r["kind"], "task": r["task"], "state": r["state"],
+               "candidates": r["candidates"], "max_candidates": r["max_candidates"], "acceptance": acceptance}
+        if r["kind"] == "code":
+            spec = json.loads(r["spec"])
+            out["code"] = {"fixture": spec["fixture"], "base_sha256": spec["sha256"], "files": sorted(spec["files"]),
+                           "allowed_paths": spec["allowed_paths"], "test_cmd": spec["test_cmd"],
+                           "patch_cap": codetask.PATCH_CAP}
+        if r["workflow"] is not None:
+            out["workflow"] = json.loads(r["workflow"])
+        if r["human_gate"] is not None:
+            out["human_gate"] = r["human_gate"]
+        return out
+
+    def create(self, task, max_candidates=2, kind="toy", fixture=None, workflow=None, human_gate=None):
+        """Admin action: new run, one token per role, one watch token per agent role, V's first work item in the
+        same commit. kind "code" loads fixtures/<fixture>: base repo snapshot (capped, sha256) + TASK.md.
+        workflow (code runs only) freezes {id, version, sha256} of the registry and contracts at creation.
+        human_gate="v_relay" (code runs only): awaiting_decision is not terminal; V relays the human's decision."""
+        if type(max_candidates) is not int or max_candidates < 1:
+            raise WBError(400, "max_candidates must be a positive int")
+        spec = None
+        if kind == "code":
+            try:
+                spec = codetask.load_fixture(fixture)
+            except (PatchError, OSError, KeyError, ValueError) as e:
+                raise WBError(400, f"fixture: {e}")
+            task = spec["task"]
+        elif kind != "toy":
+            raise WBError(400, "kind must be toy or code")
+        frozen = None
+        if workflow is not None:
+            if kind != "code":
+                raise WBError(400, "workflow runs must be kind code")
+            wf = load_workflow(workflow)
+            frozen = json.dumps({"id": wf["id"], "version": wf["version"], "sha256": wf["sha256"]}, sort_keys=True)
+        if human_gate is not None:
+            if human_gate not in HUMAN_GATES:
+                raise WBError(400, 'human_gate 只支持 "v_relay"')
+            if kind != "code":
+                raise WBError(400, "human_gate 只支持 code run")
+        if not isinstance(task, str) or not task:
+            raise WBError(400, "task must be a non-empty string")
+        run = uuid.uuid4().hex[:12]
+        tokens = {role: uuid.uuid4().hex for role in ROLES}
+        watch = {role: uuid.uuid4().hex for role in ROLES if role != "human"}
+        observer = uuid.uuid4().hex
+        with self.lock:
+            try:
+                self.db.execute("INSERT INTO runs(id,task,state,max_candidates,created,kind,spec,workflow,human_gate) "
+                                "VALUES(?,?,?,?,?,?,?,?,?)", (run, task, "new", max_candidates, time.time(), kind,
+                                                           None if spec is None else json.dumps(spec, sort_keys=True),
+                                                           frozen, human_gate))
+                for kind, toks in (("role", tokens), ("watch", watch), ("observer", {"observer": observer})):
+                    for role, tok in toks.items():
+                        self.db.execute("INSERT INTO tokens(token,run_id,role,kind) VALUES(?,?,?,?)",
+                                        (tok, run, role, kind))
+                event = {"task": task} if spec is None else {"task": task, "kind": "code", "fixture": fixture,
+                                                             "base_sha256": spec["sha256"]}
+                seq = self._event(run, "task_submitted", "human", event)
+                self._route(run, "task_submitted", seq)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+        return {"run_id": run, "tokens": tokens, "watch_tokens": watch, "observer_token": observer}
+
+    def whoami(self, token):
+        with self.lock:
+            run, role, scopes = self._auth(token)
+            return {"run_id": run, "role": role, "scopes": sorted(scopes)}
+
+    def task(self, token):
+        with self.lock:
+            run, role, scopes = self._auth(token)
+            if role == "observer":
+                raise WBError(403, "observer token may only read the dashboard endpoints")
+            return {"run": self._run_view(self._row(run), scopes)}
+
+    def repo(self, token):
+        """Base repo snapshot of a code run (file map + sha256). Any role with read_public."""
+        with self.lock:
+            run, role, scopes = self._auth(token)
+            if role == "observer":
+                raise WBError(403, "observer token may only read the dashboard endpoints")
+            if not can(scopes, "read_public"):
+                raise WBError(403, f"{role} may not read the repo")
+            r = self._row(run)
+            if r["kind"] != "code":
+                raise WBError(400, "not a code run")
+            spec = json.loads(r["spec"])
+            return {"run_id": run, "fixture": spec["fixture"], "sha256": spec["sha256"], "files": spec["files"],
+                    "allowed_paths": spec["allowed_paths"], "test_cmd": spec["test_cmd"]}
+
+    def timeline(self, token):
+        with self.lock:
+            run, role, scopes = self._auth(token)
+            if role == "observer":
+                raise WBError(403, "observer token may only read the dashboard endpoints")
+            events = self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE run_id=? ORDER BY seq",
+                                     (run,)).fetchall()
+            return {"run": self._run_view(self._row(run), scopes), "events": [self._event_view(e, scopes) for e in events]}
+
+    def inbox(self, token, work_only=False):
+        """Unacked items for the caller's role. Redelivered until acked (at-least-once; no lease).
+        Chat items carry info=true and are never work; `work` counts only work items."""
+        with self.lock:
+            run, role, _ = self._auth(token)
+            if role == "observer":  # the observer reads only the dashboard views
+                raise WBError(403, "observer token may only read the dashboard endpoints")
+            rows = self.db.execute("SELECT id, kind, event_seq, info FROM inbox WHERE run_id=? AND role=? AND acked=0 "
+                                   "ORDER BY id", (run, role)).fetchall()
+            items = [self._item_view(r) for r in rows if not (work_only and r["info"])]
+            return {"items": items, "work": sum(not r["info"] for r in rows)}
+
+    def inbox_summary(self, token):
+        """Sidecar summary: unacked WORK items of the caller's role (no chat), ids as strings, ascending.
+        Allowed for a watch token and for the role token of E, V, runner. count is exact; keys stop at 1000."""
+        with self.lock:
+            run, role, scopes = self._auth(token, watch_ok=True)
+            if "read_inbox_summary" not in scopes:  # exact membership: read_all does not imply it
+                raise WBError(403, f"{role} may not read the inbox summary")
+            ids = [str(r["id"]) for r in self.db.execute(
+                "SELECT id FROM inbox WHERE run_id=? AND role=? AND acked=0 AND info=0 ORDER BY id", (run, role))]
+            return {"count": len(ids), "keys": ids[:1000]}
+
+    def item(self, token, item_id):
+        """One of the caller's own inbox items (acked or not) with its role-filtered event and run view."""
+        with self.lock:
+            run, role, scopes = self._auth(token)
+            if role == "observer":
+                raise WBError(403, "observer token may only read the dashboard endpoints")
+            if type(item_id) is not int:
+                raise WBError(400, "item id must be an int")
+            r = self.db.execute("SELECT * FROM inbox WHERE id=? AND run_id=? AND role=?",
+                                (item_id, run, role)).fetchone()
+            if r is None:  # unknown, or another role's item: same answer as ack
+                raise WBError(404, "no such inbox item")
+            e = self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE seq=?", (r["event_seq"],)).fetchone()
+            return {"item": self._item_view(r), "event": self._event_view(e, scopes),
+                    "run": self._run_view(self._row(run), scopes)}
+
+    def next(self, token):
+        """One-call wake: first unacked WORK item (never acked here) with its role-filtered event, the run view,
+        the submit targets this role may use in the current state, and the texts of pending chat items, which
+        are acked in the same transaction (informational, now delivered). Empty inbox -> item null."""
+        with self.lock:
+            try:
+                run, role, scopes = self._auth(token)
+                if role == "observer":  # /next acks pending chat items: not allowed for the read-only viewer
+                    raise WBError(403, "observer token is read-only")
+                self._reconcile_receipts(run, role)
+                rows = self.db.execute("SELECT * FROM inbox WHERE run_id=? AND role=? AND acked=0 ORDER BY id",
+                                       (run, role)).fetchall()
+                chat = []
+                for r in rows:
+                    if r["info"]:
+                        e = self.db.execute("SELECT actor,payload FROM events WHERE seq=?", (r["event_seq"],)).fetchone()
+                        chat.append({"id": r["id"], "from": e["actor"], "text": json.loads(e["payload"]).get("text")})
+                        self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (r["id"],))
+                # chat acks commit only with the complete response: a 409 below rolls them back (chat is not lost)
+                work = next((r for r in rows if not r["info"]), None)
+                row = self._row(run)
+                out = {"item": None, "event": None, "run": self._run_view(row, scopes), "submit": [],
+                       "chat": chat, "more_work": 0}
+                if work is not None:
+                    e = self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE seq=?",
+                                        (work["event_seq"],)).fetchone()
+                    out["item"] = {"id": work["id"], "kind": work["kind"], "key": f"item-{work['id']}"}
+                    out["event"] = self._event_view(e, scopes)
+                    out["more_work"] = sum(not r["info"] for r in rows) - 1
+                    hints = CODE_HINTS if row["kind"] == "code" else HINTS
+                    cand = self._last_event(run, "candidate_ready")[1] or {}
+                    out["submit"] = [{"target": t, "payload": hints[t].replace("{n}", str(row["candidates"] + 1))
+                                      .replace("{sha}", str(cand.get("sha256")))}
+                                     for t, (sources, who, scope) in RULES.items()
+                                     if who == role and can(scopes, scope) and row["state"] in sources
+                                     and self._gate(row, t)]
+                    if work["kind"] == "awaiting_decision" and row["state"] == "awaiting_decision":
+                        out["decision"] = self._decision_brief(run, row)
+                if row["workflow"] is not None:
+                    out["contract"] = self._contract_for(row, role)
+                self.db.commit()
+                return out
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def ack(self, token, item_id):
+        with self.lock:
+            try:
+                run, role, _ = self._auth(token, mutating=True)
+                if type(item_id) is not int:
+                    raise WBError(400, "item id must be an int")
+                r = self.db.execute("SELECT id, kind FROM inbox WHERE id=? AND run_id=? AND role=?",
+                                    (item_id, run, role)).fetchone()
+                if r is None:  # unknown, or another role's item: same answer either way
+                    raise WBError(404, "no such inbox item")
+                if r["kind"] == "awaiting_decision" and self._row(run)["state"] == "awaiting_decision":
+                    raise WBError(400, "人工决定尚未提交，不能 ack：请等人在 TUI 中回答后提交 human_decision")
+                self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (item_id,))
+                self.db.commit()
+                self._touch(run, role, "ack", item_id)
+                return {"ok": True, "id": item_id}
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def _ack_receipt(self, run, role, key):
+        """A submission keyed `item-<id>` (the work item's own key) accepted for this role is the receipt for that
+        item: ack it in the same commit. Plan keys (item-<id>-plan), chat keys and other keys never match."""
+        m = re.fullmatch(r"item-([0-9]+)", key or "")
+        if m:
+            # a pending decision item is only closed by human_decision, whatever key an earlier submit used
+            self.db.execute("UPDATE inbox SET acked=1 WHERE id=? AND run_id=? AND role=? AND info=0 AND NOT "
+                            "(kind='awaiting_decision' AND (SELECT state FROM runs WHERE id=inbox.run_id)"
+                            "='awaiting_decision')", (int(m.group(1)), run, role))
+
+    def _reconcile_receipts(self, run, role):
+        """Heal a crash between a submit commit and its ack (and DBs written before receipts were atomic): an unacked
+        work item whose key `item-<id>` has a stored accepted transition for this role is acked. Chat keys excluded."""
+        for r in self.db.execute("SELECT key FROM idem WHERE run_id=? AND role=? AND key LIKE 'item-%' "
+                                 "AND fingerprint NOT LIKE '[\"say\",%'", (run, role)).fetchall():
+            self._ack_receipt(run, role, r["key"])
+
+    def transition(self, token, target, payload, key):
+        """Apply one typed transition, its event and the next inbox item in a single commit."""
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise WBError(400, "payload must be a JSON object")
+        if not isinstance(target, str):
+            raise WBError(400, "target must be a string")
+        # A repeated key replays its stored result before any expensive work (a client retrying a timed-out freeze
+        # must get the original answer, not a second discovery run).
+        with self.lock:
+            run, role, _ = self._auth(token, mutating=True)
+            prior = self._replay(run, role, key, json.dumps([target, payload], sort_keys=True))
+            if prior is not None:
+                return prior
+        # Freeze-time discovery can take tens of seconds (cold docker start). Run it before the ledger lock so it
+        # never blocks other requests; it depends only on the payload and the immutable fixture spec.
+        precomputed = self._precheck_discovery(token, target, payload)
+        with self.lock:
+            try:
+                run, role, scopes = self._auth(token, mutating=True)
+                if target not in RULES:
+                    raise WBError(400, f"unknown transition {target}")
+                fingerprint = json.dumps([target, payload], sort_keys=True)
+                prior = self._replay(run, role, key, fingerprint)
+                if prior is not None:
+                    return prior
+                row = self._row(run)
+                sources, allowed, scope = RULES[target]
+                if target == "human_decision" and role == allowed and not row["human_gate"]:
+                    raise WBError(403, "本 run 未开启 human_gate，不接受 human_decision")
+                if role != allowed or not can(scopes, scope):
+                    raise WBError(403, f"{role} may not post {target}")
+                if row["state"] not in sources:
+                    raise WBError(400, f"invalid transition {row['state']} -> {target}")
+                wf = row["workflow"] is not None
+                if target == "plan_ready":
+                    if not wf:
+                        raise WBError(400, "plan_ready is only for workflow runs")
+                    self._check_plan_ready(run, row, payload)
+                if wf and target == "candidate_ready":
+                    pl = self._last_event(run, "plan_ready")[1]
+                    if row["state"] != "plan_ready" or pl is None or payload.get("attempt") != pl["attempt"]:
+                        raise WBError(400, "submit plan_ready first")
+                    if "plan" in payload:
+                        raise WBError(400, "workflow candidates take their plan from plan_ready; omit plan")
+                if wf and target == "acceptance_frozen":
+                    plan = payload.get("plan")
+                    if not isinstance(plan, dict) or not all(isinstance(plan.get(k), str) and plan[k].strip()
+                                                             for k in ("strategy", "criteria")):
+                        raise WBError(400, "workflow acceptance_frozen needs plan.strategy and plan.criteria")
+                if target in ("acceptance_frozen", "candidate_ready") and "plan" in payload:
+                    plan = payload["plan"]
+                    allowed_fields = {"strategy", "criteria"} if target == "acceptance_frozen" else {"approach"}
+                    if (not isinstance(plan, dict) or not plan or set(plan) - allowed_fields or
+                            any(not isinstance(v, str) or not v.strip() or len(v.encode()) > 2048
+                                for v in plan.values())):
+                        raise WBError(400, "plan must contain bounded public plaintext summaries")
+                state, cands = target, row["candidates"]
+                public, private = row["acceptance_public"], row["acceptance_private"]
+                stored = payload  # what the event records; code runs normalize it
+                if row["kind"] == "code" and target not in ("plan_ready", "human_decision"):
+                    stored, public, private = self._code_payload(run, row, target, payload, public, private,
+                                                                 precomputed)
+                    if target == "candidate_ready":
+                        cands += 1
+                    elif target == "verdict":
+                        state = ("verdict_fail" if payload["verdict"] == "fail" and cands < row["max_candidates"]
+                                 else "awaiting_decision")
+                elif target == "human_decision":
+                    state, stored = self._decide(run, row, payload)
+                elif target == "acceptance_frozen":
+                    if not isinstance(payload.get("public"), dict) or not isinstance(payload.get("private"), dict):
+                        raise WBError(400, "acceptance needs public and private objects")
+                    public = json.dumps(payload["public"], sort_keys=True)
+                    private = json.dumps(payload["private"], sort_keys=True)
+                elif target == "candidate_ready":
+                    if cands >= row["max_candidates"]:
+                        raise WBError(400, "candidate cap exceeded")
+                    cands += 1
+                elif target == "verdict":
+                    verdict = payload.get("verdict")
+                    if verdict not in ("pass", "fail"):
+                        raise WBError(400, "verdict must be pass or fail")
+                    if verdict == "fail" and cands < row["max_candidates"]:
+                        state = "verdict_fail"
+                    else:
+                        state = "awaiting_decision"  # pass, or cap used up: human decides (terminal here)
+                if wf and target == "candidate_ready":  # the candidate event records the plan it implements
+                    stored = {**stored, "plan": self._last_event(run, "plan_ready")[1]["plan"]}
+                self.db.execute("UPDATE runs SET state=?, candidates=?, acceptance_public=?, acceptance_private=? "
+                                "WHERE id=?", (state, cands, public, private, run))
+                seq = self._event(run, state, role, stored)
+                self._route(run, state, seq)
+                if state == "awaiting_decision" and row["human_gate"]:  # V asks the human in its TUI
+                    self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)",
+                                    (run, "V", seq, state))
+                if target == "human_decision":  # decided: no decision item stays open, whatever the key was
+                    self.db.execute("UPDATE inbox SET acked=1 WHERE run_id=? AND role='V' AND kind='awaiting_decision'",
+                                    (run,))
+                if state == "awaiting_decision" and self.notifications:
+                    verdict = payload["verdict"]
+                    self.db.execute("INSERT INTO handoff_outbox(event_seq,run_id,verdict,attempts,reason,created) "
+                                    "VALUES(?,?,?,?,?,?)",
+                                    (seq, run, verdict, cands, "pass" if verdict == "pass" else "candidate cap exhausted",
+                                     time.time()))
+                result = {"ok": True, "state": state, "event_seq": seq}
+                self._remember(run, role, key, fingerprint, result)
+                self._ack_receipt(run, role, key)  # receipt and work ack in one commit (no stale item after a crash)
+                self.db.commit()
+                self._touch(run, role, f"submit:{target}", seq)
+                return result
+            except Exception:
+                self.db.rollback()
+                raise
+
+    def _last_event(self, run, kind):
+        e = self.db.execute("SELECT seq, payload FROM events WHERE run_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+                            (run, kind)).fetchone()
+        return (e["seq"], json.loads(e["payload"])) if e else (None, None)
+
+    def _decide(self, run, row, payload):
+        """Validate a relayed human decision. Returns (new state, event payload); writes nothing."""
+        extra = set(payload) - {"decision", "reason", "human_reply", "candidate_sha256"}
+        if extra:
+            raise WBError(400, f"human_decision 含多余字段 {sorted(extra)}")
+        decision, reply, reason = payload.get("decision"), payload.get("human_reply"), payload.get("reason", "")
+        if decision not in ("adopt", "reject"):
+            raise WBError(400, "decision 必须是 adopt 或 reject")
+        if not isinstance(reply, str) or not reply.strip() or len(reply.encode()) > 4096:
+            raise WBError(400, "human_reply 必须是人的原话（非空，最多 4096 字节）")
+        if not isinstance(reason, str) or len(reason.encode()) > 2048:
+            raise WBError(400, "reason 必须是字符串（最多 2048 字节）")
+        if decision == "reject" and not reason.strip():
+            raise WBError(400, "驳回必须给出 reason")
+        cand = self._last_event(run, "candidate_ready")[1]
+        if payload.get("candidate_sha256") != cand["sha256"]:
+            raise WBError(409, "candidate_sha256 与当前候选不一致（决定已过期或抄错）：请重新 wb next 并向人确认")
+        verdict = self._last_event(run, "awaiting_decision")[1]
+        if decision == "adopt" and verdict.get("verdict") != "pass":
+            raise WBError(400, "最后一次判定不是 pass，不能采纳，只能驳回")
+        if decision == "adopt":
+            state = "adopted"  # terminal; nothing is applied or merged
+        else:
+            state = "decision_rejected" if row["candidates"] < row["max_candidates"] else "rejected"
+        return state, {"decision": decision, "reason": reason, "human_reply": reply,
+                       "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+                       "evidence_seq": self._last_event(run, "evidence_ready")[0],
+                       "relayed_by": "V", "human_verified": False, "label": RELAY_LABEL}
+
+    def _decision_brief(self, run, row):
+        """Everything V needs to summarize for the human, in the one `wb next` call (V may read it all)."""
+        cand = self._last_event(run, "candidate_ready")[1]
+        ev = self._last_event(run, "evidence_ready")[1]
+        verdict = self._last_event(run, "awaiting_decision")[1]
+        keys = ("status", "exit_code", "run", "failures", "errors")
+        return {"candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+                "max_candidates": row["max_candidates"], "paths": cand.get("paths"), "patch": cand.get("patch"),
+                "tests": {"status": ev.get("status"),
+                          "suites": {n: {k: s[k] for k in keys if k in s} for n, s in ev.get("suites", {}).items()}},
+                "verdict": verdict.get("verdict"), "reasons": verdict.get("reasons"),
+                "summary": verdict.get("summary"), "adopt_allowed": verdict.get("verdict") == "pass"}
+
+    def _check_plan_ready(self, run, row, payload):
+        """Workflow plan_ready: attempt = candidates + 1, bounded plan summaries, and for attempt > 1 `changes` plus
+        evidence_seq equal to the latest evidence_ready seq. Writes nothing."""
+        if not isinstance(payload, dict) or set(payload) - {"attempt", "plan", "evidence_seq"}:
+            raise WBError(400, "plan_ready takes attempt, plan and evidence_seq only")
+        if row["candidates"] >= row["max_candidates"]:
+            raise WBError(400, "candidate cap exceeded")
+        attempt = payload.get("attempt")
+        if type(attempt) is not int or attempt != row["candidates"] + 1:
+            raise WBError(400, f"attempt must be {row['candidates'] + 1}")
+        plan = payload.get("plan")
+        required = ("hypothesis", "approach", "verification") + (("changes",) if attempt > 1 else ())
+        if (not isinstance(plan, dict) or set(plan) - set(PLAN_FIELDS) or any(k not in plan for k in required)
+                or any(not isinstance(v, str) or not v.strip() or len(v.encode()) > 2048 for v in plan.values())):
+            raise WBError(400, "plan needs hypothesis, approach, verification (and changes when attempt > 1), "
+                               "each a non-empty string of at most 2048 bytes")
+        ev_seq, _ = self._last_event(run, "evidence_ready")
+        if attempt > 1 or "evidence_seq" in payload:
+            if type(payload.get("evidence_seq")) is not int or payload["evidence_seq"] != ev_seq:
+                raise WBError(400, "evidence_seq must equal the latest evidence_ready seq")
+
+    @staticmethod
+    def _gate(row, target):
+        """Workflow rules on top of RULES: plan_ready only in workflow runs; a workflow candidate only from plan_ready."""
+        wf = row["workflow"] is not None
+        if target == "human_decision":
+            return row["human_gate"] is not None
+        if target == "plan_ready":
+            return wf
+        if target == "candidate_ready" and wf:
+            return row["state"] == "plan_ready"
+        return True
+
+    def _contract_for(self, row, role):
+        """Markdown contract of the role's next step in a workflow run, or None. The frozen registry sha must still
+        match the files on disk: a changed workflow cannot serve contracts to a run created under the old one."""
+        step = CONTRACT_STEPS.get((role, row["state"]))
+        if step is None:
+            return None
+        frozen = json.loads(row["workflow"])
+        wf = load_workflow(frozen["id"])
+        if wf["sha256"] != frozen["sha256"]:
+            raise WBError(409, "workflow files changed since this run was created; contract refused")
+        node = next(n for n in wf["nodes"] if n["id"] == step)
+        md = wf["contracts"][node["contract"]]
+        return {"workflow": wf["id"], "version": wf["version"], "node": step, "title": node["title"],
+                "markdown": md, "sha256": hashlib.sha256(md.encode("utf-8")).hexdigest()}
+
+    def _precheck_discovery(self, token, target, payload):
+        """For a code run's acceptance_frozen: validate the payload and run freeze-time discovery outside the lock.
+        Returns (discovery, spec) or None. Auth and state are rechecked under the lock; only the expensive part moves."""
+        if target != "acceptance_frozen":
+            return None
+        with self.lock:
+            r = self.db.execute("SELECT r.kind, r.spec, t.run_id FROM tokens t JOIN runs r ON r.id=t.run_id "
+                                "WHERE t.token=? AND t.kind='role'", (token or "",)).fetchone()
+        if r is None or r["kind"] != "code" or not isinstance(payload, dict):
+            return None
+        if not self._shape_ok(payload):
+            return None  # the locked path raises the 400 for a malformed acceptance
+        try:
+            pub, priv = codetask.normalize_acceptance(payload)
+            spec = json.loads(r["spec"])
+            return runner_code.discover(spec["files"], pub["files"], priv["files"])
+        except PatchError as e:
+            raise WBError(400, str(e))
+
+    @staticmethod
+    def _shape_ok(payload):
+        return isinstance(payload.get("public"), dict) and isinstance(payload.get("private"), dict)
+
+    def _attempt_with_sha(self, run, sha):
+        """Attempt number of the earliest candidate in this run with this patch sha256, or None."""
+        for e in self.db.execute("SELECT payload FROM events WHERE run_id=? AND kind='candidate_ready' ORDER BY seq",
+                                 (run,)):
+            p = json.loads(e["payload"])
+            if p.get("sha256") == sha:
+                return p.get("attempt")
+        return None
+
+    def _code_payload(self, run, row, target, payload, public, private, precomputed=None):
+        """Validate a code-run transition payload. Returns (event payload, acceptance_public, acceptance_private)."""
+        spec = json.loads(row["spec"])
+        try:
+            if target == "acceptance_frozen":
+                pub, priv = codetask.normalize_acceptance(payload)
+                # freeze-time discovery on the BASE repo: every suite must import and collect >0 tests
+                disc = precomputed if precomputed is not None else runner_code.discover(
+                    spec["files"], pub["files"], priv["files"])
+                pub["discovery"] = disc["mode"]  # "docker" (dry collect in the runner's container) or "static" (ast)
+                pub["collected"] = disc["public"]
+                # holdout: summary only, no names; its collected count is visible to E as well
+                pub["holdout"] = {"files": len(priv["files"]), "sha256": priv["sha256"], "collected": disc["holdout"]}
+                stored = {"public": pub, "private": priv, "pass_rule": pub["pass_rule"], "discovery": disc}
+                if "plan" in payload:
+                    stored["plan"] = payload["plan"]
+                return stored, json.dumps(pub, sort_keys=True), json.dumps(priv, sort_keys=True)
+            if target == "candidate_ready":
+                if row["candidates"] >= row["max_candidates"]:
+                    raise WBError(400, "candidate cap exceeded")
+                patch = payload.get("patch")
+                if isinstance(patch, str):  # identical to an earlier candidate: refused, no cap use, no stored result
+                    dup = self._attempt_with_sha(run, codetask.sha256_text(patch))
+                    if dup is not None:
+                        raise WBError(409, f"duplicate candidate: identical to attempt {dup}; change the patch "
+                                           f"before resubmitting")
+                if payload.get("attempt") != row["candidates"] + 1:
+                    raise WBError(400, f"attempt must be {row['candidates'] + 1}")
+                if payload.get("base_sha256") != spec["sha256"]:
+                    raise WBError(400, "base_sha256 does not match the run's base snapshot")
+                paths = codetask.validate_patch(patch, spec["allowed_paths"])
+                if payload.get("sha256") != codetask.sha256_text(patch):
+                    raise WBError(400, "sha256 does not match the patch")
+                codetask.check_patch_applies(spec["files"], patch)  # git apply --check only; nothing runs
+                extra = set(payload) - {"attempt", "patch", "sha256", "base_sha256", "note", "plan"}
+                if extra:
+                    raise WBError(400, f"unexpected candidate fields {sorted(extra)}")
+                return {**payload, "paths": paths}, public, private
+            if target == "evidence_ready":
+                _, cand = self._last_event(run, "candidate_ready")
+                if payload.get("candidate_sha256") != cand["sha256"]:
+                    raise WBError(400, "evidence does not reference the current candidate")
+                if payload.get("status") not in ("ok", "inconclusive", "patch_rejected"):
+                    raise WBError(400, "status must be ok, inconclusive or patch_rejected")
+                if not isinstance(payload.get("suites"), dict) or set(payload["suites"]) != set(SUITES):
+                    raise WBError(400, "suites must have exactly public and holdout")
+                if len(json.dumps(payload)) > 64 * 1024:
+                    raise WBError(400, "evidence exceeds 64 KiB")
+                return payload, public, private
+            if target == "verdict":
+                if payload.get("verdict") not in ("pass", "fail"):
+                    raise WBError(400, "verdict must be pass or fail")
+                ev_seq, ev = self._last_event(run, "evidence_ready")
+                for_e = {"evidence_seq": ev_seq, **self._feedback_for_e(ev)}
+                if row["workflow"] is not None:  # public summary, shown to E and the observer
+                    s = payload.get("summary")
+                    if not isinstance(s, str) or not s.strip() or len(s.encode()) > 2048:
+                        raise WBError(400, "workflow verdict needs a public summary string (<=2048 bytes)")
+                    for_e["summary"] = s
+                return {**payload, "for_e": for_e}, public, private
+        except PatchError as e:
+            raise WBError(400, str(e))
+        raise WBError(400, f"unknown transition {target}")
+
+    def say(self, token, text, key):
+        """Chat: timeline event plus an info inbox item for every other role, in one commit.
+        Never changes state and never creates work items."""
+        with self.lock:
+            try:
+                run, role, scopes = self._auth(token, mutating=True)
+                if not can(scopes, "say"):
+                    raise WBError(403, f"{role} may not say")
+                if not isinstance(text, str) or not text:
+                    raise WBError(400, "text must be a non-empty string")
+                fingerprint = json.dumps(["say", text])
+                prior = self._replay(run, role, key, fingerprint)
+                if prior is not None:
+                    return prior
+                seq = self._event(run, "chat", role, {"text": text})
+                for other in ROLES:
+                    if other != role:
+                        self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind,info) VALUES(?,?,?,?,1)",
+                                        (run, other, seq, "chat"))
+                result = {"ok": True, "event_seq": seq}
+                self._remember(run, role, key, fingerprint, result)
+                self.db.commit()
+                self._touch(run, role, "say", seq)
+                return result
+            except Exception:
+                self.db.rollback()
+                raise
+
+    # --- observer dashboard (read-only) ------------------------------------------------------------------
+    def _touch(self, run, role, kind, seq):
+        """Best-effort last-activity marker for the dashboard; never fails a write."""
+        try:
+            self.db.execute("INSERT INTO activity(run_id,role,kind,at) VALUES(?,?,?,?)",
+                            (run, role, kind, time.time()))
+        except sqlite3.Error:
+            pass
+
+    @staticmethod
+    def _summary(payload):
+        """Short neutral string for the timeline summary; no secrets, escape happens client-side."""
+        try:
+            j = json.dumps(payload, sort_keys=True)
+        except (TypeError, ValueError):
+            j = str(payload)
+        return j[:120]
+
+    @staticmethod
+    def _public_tests(public):
+        """Public acceptance files -> [{file, tests}] with test names parsed from `def test_*`. Public files only."""
+        files = public.get("files") if isinstance(public, dict) and isinstance(public.get("files"), dict) else {}
+        return [{"file": name, "tests": re.findall(r"def (test_\w+)", src) if isinstance(src, str) else []}
+                for name, src in sorted(files.items())]
+
+    @staticmethod
+    def _contract_view(md):
+        """Title (first '# ' line) and the 必须产出 / 完成标准 sections of one contract markdown file."""
+        head = re.search(r"^# (.+)$", md, re.M)
+
+        def section(name):
+            m = re.search(r"^## " + name + r"[^\n]*\n(.*?)(?=^## |\Z)", md, re.M | re.S)
+            return m.group(1).strip() if m else None
+        return {"title": head.group(1).strip() if head else None,
+                "produce": section("必须产出"), "done": section("完成标准")}
+
+    def _workflow_view(self, r, events):
+        """Workflow runs only. Per-attempt node states computed from ledger events, public plans (plan_ready),
+        public verdict summaries, and contract text from the frozen registry. Holdout names, output, hashes and
+        V's private reasons are never read here."""
+        frozen = json.loads(r["workflow"])
+        out = {"id": frozen.get("id"), "version": frozen.get("version"), "sha256": frozen.get("sha256")}
+        try:
+            wf = load_workflow(frozen["id"])
+        except WBError as e:
+            out.update({"error": str(e), "stale": True, "nodes": [], "attempts": [], "current": None,
+                        "v_plan": None})
+            return out
+        out["stale"] = wf["sha256"] != frozen.get("sha256")
+        out["nodes"] = [{"id": n["id"], "title": n.get("title"), "ring": n.get("ring"), "role": n.get("role"),
+                          "implemented": bool(n.get("implemented")),
+                          "contract": None if n.get("contract") is None else
+                          {"path": n["contract"], **self._contract_view(wf["contracts"][n["contract"]])}}
+                         for n in wf["nodes"]]
+        task = acc = None
+        plans, cands, evs, verdicts, decisions = {}, {}, {}, {}, {}
+        last_cand = last_ev = None
+        for e in events:
+            src = json.loads(e["payload"])
+            k = e["kind"]
+            if k == "task_submitted":
+                task = e
+            elif k == "acceptance_frozen":
+                acc = (e, src)
+            elif k == "plan_ready":
+                plans[src.get("attempt")] = (e, src)
+            elif k == "candidate_ready":
+                last_cand = src.get("attempt")
+                cands[last_cand] = (e, src)
+            elif k == "evidence_ready":
+                last_ev = src.get("attempt") or last_cand
+                evs[last_ev] = (e, src)
+            elif k in ("verdict_fail", "awaiting_decision"):
+                fe = src.get("for_e") if isinstance(src.get("for_e"), dict) else {}
+                verdicts[fe.get("attempt", last_ev)] = (e, src)
+            elif k in DECISION_EVENTS:
+                decisions[src.get("attempt")] = (e, src)
+        st, n_c, mx = r["state"], r["candidates"], r["max_candidates"]
+        node, owner, cur_att = {
+            "new": ("V2", "V", None), "acceptance_frozen": ("E2", "E", n_c + 1),
+            "verdict_fail": ("E2", "E", n_c + 1), "decision_rejected": ("E2", "E", n_c + 1), "plan_ready": ("E3", "E", n_c + 1),
+            "candidate_ready": ("V3", "runner", n_c), "evidence_ready": ("V4", "V", n_c),
+            "awaiting_decision": ("H", "human", n_c)}.get(st, (None, None, None))
+        ids = set(plans) | set(cands) | set(evs) | set(verdicts)
+        if st in ("new", "acceptance_frozen", "verdict_fail", "decision_rejected") and n_c < mx:
+            ids.add(n_c + 1)  # the next attempt exists as soon as E has work for it
+        ids.discard(None)
+
+        def clip(s, n=120):
+            return None if s is None else str(s)[:n]
+
+        def here(nd, a):
+            return node == nd and (cur_att is None or cur_att == a)
+
+        def pending(nd, a, item, summary):
+            if item is not None:
+                return {"status": "done", "seq": item["seq"], "at": item["at"], "actor": item["actor"],
+                        "summary": clip(summary)}
+            return {"status": "ready" if here(nd, a) else "waiting"}
+
+        attempts = []
+        for a in sorted(ids):
+            p, c, ev, v = plans.get(a), cands.get(a), evs.get(a), verdicts.get(a)
+            steps = {
+                "V1": pending("V1", a, task, "任务已提交"),
+                "V2": pending("V2", a, acc[0] if acc else None, "验收已冻结"),
+                "E1": {"status": "not_applicable"},
+                "E2": pending("E2", a, p[0] if p else None, clip((p[1].get("plan") or {}).get("approach")) if p else None),
+                "E3": pending("E3", a, c[0] if c else None,
+                              "文件：" + ", ".join(str(x) for x in (c[1].get("paths") or [])) if c else None),
+                "V3": pending("V3", a, ev[0] if ev else None, "证据状态：" + str(ev[1].get("status")) if ev else None),
+                "V4": pending("V4", a, v[0] if v else None, clip(v[1].get("summary")) if v else None),
+                "X": {"status": "not_applicable"},
+                "V5": {"status": "unimplemented"},
+            }
+            if v is not None and v[0]["kind"] == "verdict_fail":
+                steps["E4"] = {"status": "done", "seq": v[0]["seq"], "at": v[0]["at"], "actor": "E",
+                              "summary": "读取公开反馈与证据"}
+                steps["E5"] = {"status": "done", "seq": v[0]["seq"], "at": v[0]["at"], "actor": "E",
+                              "summary": "诊断并准备下一轮方案"}
+            elif v is not None:
+                steps["E4"] = steps["E5"] = {"status": "not_applicable"}
+            else:
+                steps["E4"] = steps["E5"] = {"status": "waiting"}
+            if v is not None and v[0]["kind"] == "awaiting_decision":
+                steps["H"] = {"status": "ready" if here("H", a) else "done", "seq": v[0]["seq"],
+                               "at": v[0]["at"], "actor": v[0]["actor"], "summary": "待人工决策"}
+            else:
+                steps["H"] = {"status": "waiting"}
+            d = decisions.get(a)
+            if d is not None:
+                steps["H"] = {"status": "done", "seq": d[0]["seq"], "at": d[0]["at"], "actor": d[0]["actor"],
+                              "summary": ("采纳" if d[1].get("decision") == "adopt" else "驳回") + "（由 V 转述）"}
+                if d[0]["kind"] == "decision_rejected":
+                    for nd, text in (("E4", "读取人工驳回原因"), ("E5", "诊断并准备下一轮方案")):
+                        steps[nd] = {"status": "done", "seq": d[0]["seq"], "at": d[0]["at"], "actor": "E",
+                                     "summary": text}
+            plan = None
+            if p is not None:
+                pl = p[1].get("plan") if isinstance(p[1].get("plan"), dict) else {}
+                plan = {"seq": p[0]["seq"], "at": p[0]["at"], "actor": p[0]["actor"],
+                        "evidence_seq": p[1].get("evidence_seq"),
+                        **{k: pl[k] for k in PLAN_FIELDS if k in pl}}
+            verdict = None
+            if v is not None:
+                verdict = {"seq": v[0]["seq"], "at": v[0]["at"], "verdict": v[1].get("verdict"),
+                           "summary": v[1].get("summary"),
+                           "pass_rule": v[1].get("pass_rule") or (acc[1].get("pass_rule") if acc else None)}
+            attempts.append({"attempt": a, "steps": steps, "plan": plan, "verdict": verdict})
+        out.update({"attempts": attempts,
+                    "current": {"attempt": cur_att, "node": node, "owner": owner},
+                    "v_plan": (acc[1].get("plan") if acc else None)})
+        return out
+
+    def _dashboard_run(self, run, reveal):
+        """One run's full observer view: header, per-role status, timeline, candidates, evidence, verdicts, chat."""
+        r = self._row(run)
+        if r is None:
+            raise WBError(404, "no such run")
+        roles = ("E", "V", "runner")
+        now = time.time()
+        status = {}
+        for role in roles:
+            rows = self.db.execute("SELECT info, COUNT(*) AS n FROM inbox WHERE run_id=? AND role=? AND acked=0 "
+                                   "GROUP BY info", (run, role)).fetchall()
+            counts = {row["info"]: row["n"] for row in rows}
+            acts = self.db.execute("SELECT kind, at FROM activity WHERE run_id=? AND role=? ORDER BY at",
+                                   (run, role)).fetchall()
+            times = {a["kind"]: a["at"] for a in acts}
+            last_submit = max((t for k, t in times.items() if k.startswith("submit")), default=None)
+            last_ack = times.get("ack")
+            last_say = times.get("say")
+            last = max((t for t in (last_submit, last_ack, last_say) if t is not None), default=None)
+            status[role] = {"work_pending": counts.get(0, 0), "info_pending": counts.get(1, 0),
+                            "unacked": sum(counts.values()),
+                            "last_submit_at": last_submit, "last_ack_at": last_ack, "last_say_at": last_say,
+                            "last_activity_at": last, "seconds_since_activity":
+                                None if last is None else round(max(0.0, now - last), 1)}
+        events = self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE run_id=? ORDER BY seq",
+                                 (run,)).fetchall()
+        timeline, candidates, evidence, verdicts, chat = [], [], [], [], []
+        decisions = []
+        acceptance = None
+        attempt = None
+        for e in events:
+            src = json.loads(e["payload"])  # raw stored payload; redaction is applied per field below
+            if e["kind"] == "acceptance_frozen":
+                disc = src.get("discovery") if isinstance(src.get("discovery"), dict) else {}
+                acceptance = {"public": src.get("public"), "plan": src.get("plan"),
+                              "pass_rule": src.get("pass_rule"),
+                              "public_tests": self._public_tests(src.get("public")),
+                              "discovery": {k: disc[k] for k in ("mode", "public", "holdout") if k in disc}}
+                if reveal:
+                    acceptance["private"] = src.get("private")
+            # attempt the event belongs to: candidate/evidence/verdict carry theirs, others have none
+            ev_attempt = None
+            if e["kind"] == "candidate_ready":
+                ev_attempt = src.get("attempt")
+            elif e["kind"] == "evidence_ready":
+                ev_attempt = src.get("attempt") or attempt
+            elif e["kind"] in ("verdict_fail", "awaiting_decision"):
+                fe = src.get("for_e")
+                ev_attempt = fe.get("attempt") if isinstance(fe, dict) else None
+            elif e["kind"] in DECISION_EVENTS:
+                ev_attempt = src.get("attempt")
+                decisions.append({"seq": e["seq"], "at": e["at"], "actor": e["actor"], "attempt": ev_attempt,
+                                  "outcome": e["kind"],
+                                  **{k: src.get(k) for k in ("decision", "reason", "human_reply", "candidate_sha256",
+                                                             "relayed_by", "human_verified", "label")}})
+            timeline.append({"seq": e["seq"], "at": e["at"], "kind": e["kind"], "actor": e["actor"],
+                             "next_owner": NEXT.get(e["kind"]), "attempt": ev_attempt,
+                             "summary": ""})
+            if e["kind"] == "candidate_ready":
+                attempt = src.get("attempt")
+                sha = src.get("sha256")
+                paths = src.get("paths")
+                candidates.append({"attempt": attempt, "plan": src.get("plan"),
+                                   "patch": src.get("patch"), "seq": e["seq"],
+                                   "sha256": sha[:12] if isinstance(sha, str) else None,
+                                   "sha256_full": sha if isinstance(sha, str) else None,
+                                   "paths": paths if isinstance(paths, list) else None,
+                                   "size": len(src.get("patch") or ""),
+                                   "at": e["at"]})
+            elif e["kind"] == "evidence_ready":
+                suites = src.get("suites") if isinstance(src.get("suites"), dict) else {}
+                pub = suites.get("public") if isinstance(suites.get("public"), dict) else {}
+                hold = suites.get("holdout") if isinstance(suites.get("holdout"), dict) else {}
+                # holdout: whitelist counts only (names, output and hashes never leave without reveal)
+                holdout = self._suite_for_e("holdout", hold)
+                if type(hold.get("duration_s")) in (int, float):
+                    holdout["duration_s"] = hold["duration_s"]
+                if reveal:
+                    holdout.update({k: hold[k] for k in ("status", "exit_code", "run", "failures", "errors")
+                                    if k in hold})
+                if not suites:
+                    holdout = {}
+                evidence.append({"seq": e["seq"], "attempt": ev_attempt, "status": src.get("status"),
+                                 "reason": None if not reveal else src.get("reason"),
+                                 "candidate_sha256": src.get("candidate_sha256"),
+                                 "isolation": src.get("isolation") if isinstance(src.get("isolation"), dict) else None,
+                                 "runner_version": src.get("runner_version"),
+                                 "public": {k: pub[k] for k in ("status", "exit_code", "run", "failures", "errors",
+                                                               "skipped", "duration_s", "timed_out",
+                                                               "output_tail") if k in pub},
+                                 "holdout": holdout,
+                                 "at": e["at"]})
+            elif e["kind"] in ("verdict_fail", "awaiting_decision") and "verdict" in src:
+                fe = src.get("for_e") if isinstance(src.get("for_e"), dict) else {}
+                fsuites = fe.get("suites") if isinstance(fe.get("suites"), dict) else {}
+                feedback = fsuites.get("public") if isinstance(fsuites.get("public"), dict) else None
+                verdicts.append({"verdict": src.get("verdict"), "actor": e["actor"], "at": e["at"],
+                                 "seq": e["seq"], "attempt": ev_attempt, "pass_rule": src.get("pass_rule"),
+                                 "evidence_seq": fe.get("evidence_seq"), "feedback": feedback,
+                                 "summary": fe.get("summary"),
+                                 "reason": (src.get("reasons") or src.get("reason")) if reveal else None})
+            elif e["kind"] == "chat":
+                chat.append({"seq": e["seq"], "from": e["actor"], "text": src.get("text"), "at": e["at"]})
+        last_at = events[-1]["at"] if events else r["created"]
+        header = {"id": r["id"], "kind": r["kind"], "task": r["task"], "state": r["state"],
+                  "candidates": r["candidates"], "max_candidates": r["max_candidates"], "created": r["created"],
+                  "last_event_at": last_at}
+        if r["human_gate"] is not None:
+            header["human_gate"] = r["human_gate"]
+        if reveal and r["acceptance_private"] is not None:
+            header["acceptance_private"] = json.loads(r["acceptance_private"])
+        view = {"run": header, "roles": status, "timeline": timeline, "acceptance": acceptance,
+                "next_owner": NEXT.get(r["state"] if r["state"] != "new" else "task_submitted"),
+                "candidates": candidates,
+                "evidence": evidence, "verdicts": verdicts, "chat": chat, "reveal": bool(reveal)}
+        if r["human_gate"] is not None:  # gated runs only
+            view["decisions"] = decisions
+        if r["workflow"] is not None:  # workflow runs only; non-workflow views carry no such key
+            view["workflow"] = self._workflow_view(r, events)
+        return view
+
+    def dashboard_runs(self, token):
+        """GET /ui/runs. Admin token: every run. Observer token: only its own run."""
+        with self.lock:
+            if self._is_admin(token):
+                rows = self.db.execute("SELECT id FROM runs ORDER BY created").fetchall()
+                return {"runs": [self._dashboard_header(r["id"]) for r in rows], "scope": "admin",
+                        "lark": self.outbox_status()}
+            run, role, scopes = self._auth(token)  # observer (or any role token): its run only
+            return {"runs": [self._dashboard_header(run)], "scope": role}
+
+    def _dashboard_header(self, run):
+        r = self._row(run)
+        events = self.db.execute("SELECT at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 1", (run,)).fetchone()
+        return {"id": r["id"], "kind": r["kind"], "task": r["task"], "state": r["state"],
+                "candidates": r["candidates"], "max_candidates": r["max_candidates"], "created": r["created"],
+                "last_event_at": events["at"] if events else r["created"],
+                **({"human_gate": r["human_gate"]} if r["human_gate"] is not None else {})}
+
+    def dashboard_detail(self, token, run_id, reveal):
+        """GET /ui/runs/<id>?reveal=1. Observer token: redacted view of its run; reveal only widens this.
+        E/V/runner role tokens are refused (reveal is not for agents); admin may look at any run."""
+        with self.lock:
+            if self._is_admin(token):
+                return {**self._dashboard_run(run_id, reveal), "lark": self.outbox_status()}
+            run, role, scopes = self._auth(token)
+            if role != "observer":
+                raise WBError(403, "role tokens may not read the dashboard; use the observer or admin token")
+            if run != run_id:
+                raise WBError(404, "no such run")
+            return self._dashboard_run(run, reveal)
+
+    def _run_of(self, token):
+        r = self.db.execute("SELECT run_id FROM tokens WHERE token=?", (token or "",)).fetchone()
+        return r["run_id"] if r else None
+
+    def _is_admin(self, token):
+        return bool(self.admin_token) and hmac.compare_digest(token or "", self.admin_token)
+
+
+class Handler(BaseHTTPRequestHandler):
+    ledger = None
+    admin_token = ""
+
+    def log_message(self, *_):
+        pass
+
+    def send(self, code, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_html(self, code, html):
+        raw = html.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                         "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def body(self):
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+
+    def bearer(self):
+        auth = self.headers.get("Authorization", "")
+        return auth[7:] if auth.startswith("Bearer ") else ""
+
+    def handle_api(self, method):
+        path, _, query = self.path.partition("?")
+        d = self.body() if method == "POST" else {}
+        L, t = self.ledger, self.bearer()
+        if (method, path) == ("POST", "/runs"):
+            if not self.admin_token or not hmac.compare_digest(t, self.admin_token):
+                raise WBError(401, "admin token required")
+            return self.send(200, L.create(d.get("task"), d.get("max_candidates", 2), d.get("kind", "toy"),
+                                           d.get("fixture"), d.get("workflow"), d.get("human_gate")))
+        routes = {
+            ("GET", "/whoami"): lambda: L.whoami(t),
+            ("GET", "/next"): lambda: L.next(t),  # GET with a side effect: acks pending chat items only
+            ("GET", "/inbox"): lambda: L.inbox(t, "work=1" in query.split("&")),
+            ("GET", "/inbox/summary"): lambda: L.inbox_summary(t),
+            ("GET", "/task"): lambda: L.task(t),
+            ("GET", "/repo"): lambda: L.repo(t),
+            ("GET", "/timeline"): lambda: L.timeline(t),
+            ("GET", "/ui/runs"): lambda: self.ui_runs(L, t),
+            ("POST", "/ack"): lambda: L.ack(t, d["id"]),
+            ("POST", "/transition"): lambda: L.transition(t, d["target"], d.get("payload"), d.get("key")),
+            ("POST", "/say"): lambda: L.say(t, d.get("text"), d.get("key")),
+        }
+        fn = routes.get((method, path))
+        if fn is None and method == "GET" and path.startswith("/inbox/"):
+            fn = lambda: L.item(t, int(path[len("/inbox/"):]))  # ValueError -> 400
+        if fn is None and method == "GET" and path.startswith("/ui/runs/"):
+            run_id = path[len("/ui/runs/"):]
+            reveal = "reveal=1" in query.split("&")
+            fn = lambda: L.dashboard_detail(t, run_id, reveal)
+        if fn is None:
+            return self.send(404, {"error": "not found"})
+        self.send(200, fn())
+
+    def ui_runs(self, L, t):
+        """GET /ui/runs: admin token -> every run; observer or role token -> only its own run."""
+        return L.dashboard_runs(t)
+
+    def run_api(self, method):
+        try:
+            self.handle_api(method)
+        except WBError as e:
+            self.send(e.code, {"error": str(e)})
+        except (KeyError, TypeError, ValueError) as e:
+            self.send(400, {"error": f"bad request: {e}"})
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/ui":
+            return self.serve_ui()
+        if path.startswith("/ui/runs"):
+            return self.run_api("GET")
+        self.run_api("GET")
+
+    def serve_ui(self):
+        """GET /ui: the self-contained dashboard page. Token is entered in the page and kept in
+        sessionStorage; it is never in the URL and never logged."""
+        import os
+        html_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+        try:
+            with open(html_path, encoding="utf-8") as f:
+                html = f.read()
+        except OSError as e:
+            return self.send(500, {"error": f"dashboard.html missing: {e}"})
+        self.send_html(200, html)
+
+    def do_POST(self):
+        self.run_api("POST")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def valid_lark_url(url):
+    try:
+        p = urlsplit(url)
+        return (p.scheme == "https" and p.hostname in ("open.larksuite.com", "open.feishu.cn")
+                and p.port in (None, 443) and not p.username and not p.password and not p.query
+                and not p.fragment and p.path.startswith("/open-apis/bot/v2/hook/")
+                and bool(p.path.split("/")[-1]))
+    except ValueError:
+        return False
+
+
+def deliver_handoff(ledger, webhook, dashboard_base="", opener=None):
+    """One outbox attempt. Retries are bounded (HANDOFF_MAX_TRIES); a failure is logged without the webhook URL,
+    the response body or the notice text, and stays visible as `failed` in outbox_status. A crash between the
+    send and the `sent` update can deliver the same notice twice: event_seq is stable, so a receiver may dedupe."""
+    if not valid_lark_url(webhook) or not ledger.notifications:  # disabled: backlog kept, nothing sent
+        return False
+    with ledger.lock:
+        row = ledger.db.execute("SELECT * FROM handoff_outbox WHERE sent=0 AND tries<? AND next_try<=? "
+                                "ORDER BY event_seq LIMIT 1", (HANDOFF_MAX_TRIES, time.time())).fetchone()
+        if row is None:
+            return False
+        ledger.db.execute("UPDATE handoff_outbox SET tries=tries+1, next_try=? WHERE event_seq=?",
+                          (time.time() + 60 * (2 ** row["tries"]), row["event_seq"]))
+        ledger.db.commit()
+    created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["created"])) if row["created"] else "未知 unknown"
+    text = (f"人工审核提醒 / Human review\n来源 Source: workbench run {row['run_id']} (event #{row['event_seq']})\n"
+            f"结论 Verdict: {row['verdict']}\n原因 Reason: {row['reason']}\n"
+            f"尝试 Attempt: {row['attempts']}\n时间 Time: {created}")
+    with ledger.lock:
+        gated = ledger._row(row["run_id"])
+    if gated is not None and gated["human_gate"]:
+        text += "\n请在 V 的 nanopi TUI 中回答：采纳或驳回（在本消息里回复无效）"
+    if dashboard_base:
+        p = urlsplit(dashboard_base)
+        if p.scheme in ("http", "https") and p.hostname and not p.username and not p.password and not p.query and not p.fragment:
+            text += "\n" + dashboard_base.rstrip("/") + "/ui#run=" + quote(row["run_id"], safe="")
+    req = Request(webhook, data=json.dumps({"msg_type": "text", "content": {"text": text}}).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with (opener or build_opener(NoRedirect())).open(req, timeout=5) as response:
+            result = json.loads(response.read(65536))
+            ok = response.status == 200 and result.get("code", result.get("StatusCode")) == 0
+    except Exception as e:
+        ok = False
+        # type and status only: never the URL, response body or notice text
+        print(f"wb-notify: handoff event #{row['event_seq']} attempt {row['tries'] + 1}/{HANDOFF_MAX_TRIES} "
+              f"failed: {type(e).__name__}", file=sys.stderr, flush=True)
+    if ok:
+        with ledger.lock:
+            ledger.db.execute("UPDATE handoff_outbox SET sent=1 WHERE event_seq=?", (row["event_seq"],))
+            ledger.db.commit()
+    return True
+
+
+def serve(db, port=0, host="127.0.0.1"):
+    admin = os.environ.get("WB_ADMIN_TOKEN", "")
+    if not admin:
+        sys.exit("WB_ADMIN_TOKEN must be set (used only for POST /runs)")
+    webhook = os.environ.get("WB_LARK_WEBHOOK_URL", "")
+    if webhook and not valid_lark_url(webhook):
+        sys.exit("Invalid Lark webhook configuration")
+    Handler.ledger = Ledger(db, admin_token=admin, notifications=bool(webhook))
+    backlog = Handler.ledger.db.execute("SELECT COUNT(*) FROM handoff_outbox WHERE sent=0").fetchone()[0]
+    if backlog and not webhook:  # disabled config on restart: say so, never send the old notices
+        print(f"wb-notify: {backlog} undelivered handoff notice(s) kept; notifications disabled (no webhook set)",
+              file=sys.stderr, flush=True)
+    if webhook:
+        ledger = Handler.ledger
+        dashboard_base = os.environ.get("WB_DASHBOARD_BASE_URL", "")
+        def notify_loop():
+            while True:
+                try:
+                    deliver_handoff(ledger, webhook, dashboard_base)
+                except Exception:
+                    pass
+                time.sleep(5)
+        threading.Thread(target=notify_loop, daemon=True).start()
+    Handler.admin_token = admin
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(server.server_address[1], flush=True)
+    server.serve_forever()
+
+
+def call(base, method, path, data=None, token=None):
+    """Tiny stdlib client used by demo.py and tests; token goes in the Authorization header."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(base + path, method=method, headers=headers,
+                  data=None if data is None else json.dumps(data).encode())
+    with urlopen(req) as r:
+        return json.load(r)
+
+
+if __name__ == "__main__":
+    serve(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 0,
+          sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1")

@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""wb: stdlib client for the pull-inbox workbench. Reads WB_URL and WB_TOKEN from the environment.
+
+Commands (all print JSON on stdout; errors go to stderr with exit 1):
+  wb whoami | wb next | wb inbox [--work] | wb show [ID] [--timeline] | wb ack ID | wb say TEXT --key K
+  `wb next`: first unacked work item + its event + run + allowed submit targets + pending chat texts (chat is
+  acked by the call; the work item never is). {"item": null, ...} when there is no work.
+  `wb inbox` lists work items and chat items (info: true); `work` counts work items only; --work hides chat.
+  `wb inbox --watch`: one compact line {"count":N,"keys":["id",...]} (work items only) for the watch sidecar;
+  works with a role token or a watch token (WB_TOKEN=$WB_WATCH_TOKEN). Read-only; on error: stderr, exit 1.
+  `wb show ID` returns your inbox item ID with its event; `wb show` alone returns the run (--timeline: + events).
+  wb submit TARGET --json PAYLOAD --key K     (TARGET: acceptance_frozen, candidate_ready, evidence_ready, verdict,
+      human_decision: V only, runs with human_gate; only after the human answered in V's TUI)
+  wb contract                                  current step contract (markdown + sha256) from `wb next`; {"contract": null} if none
+Workflow runs (flywheel-v1, run.workflow set):
+  wb submit-plan --attempt N --hypothesis T --approach T --verification T [--changes T] [--evidence-seq N] --key K
+      E posts plan_ready before each candidate; --changes is required when N > 1; --evidence-seq must equal the
+      latest evidence_ready seq (required when N > 1). Writes no inbox item; E then runs submit-patch and acks.
+Code runs (run.kind == "code"):
+  wb repo              base snapshot {files, sha256, allowed_paths, test_cmd}
+  wb checkout DIR      base repo + public tests (tests/, never the holdout) into a new DIR, git init + commit
+  wb submit-patch DIR --key K [--attempt N]   `git diff` vs that commit (new files included) -> candidate_ready
+The token is never printed. Keys make retries safe: the same key returns the original result.
+"""
+import argparse, json, os, subprocess, sys
+sys.dont_write_bytecode = True  # wb is run via its shebang too; keep the workbench dir free of __pycache__
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import codetask
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+def fail(msg):
+    sys.exit(f"wb: error: {msg}")
+
+
+# POST /transition may run freeze-time discovery (cold docker: tens of seconds). Its client timeout must exceed
+# runner_code.DISCOVERY_BUDGET_S so a freeze answers (or refuses) before wb gives up; other calls keep 30 s.
+TRANSITION_TIMEOUT_S = 90
+
+
+def request(method, path, data=None):
+    base = os.environ.get("WB_URL", "").rstrip("/")
+    token = os.environ.get("WB_TOKEN", "")
+    if not base:
+        fail("WB_URL is not set")
+    if not token:
+        fail("WB_TOKEN is not set")
+    req = Request(base + path, method=method, data=None if data is None else json.dumps(data).encode(),
+                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    try:
+        with urlopen(req, timeout=TRANSITION_TIMEOUT_S if path == "/transition" else 30) as r:
+            return json.load(r)
+    except HTTPError as e:
+        try:
+            msg = json.load(e).get("error", e.reason)
+        except ValueError:
+            msg = e.reason
+        fail(f"HTTP {e.code} on {method} {path}: {msg}")
+    except URLError as e:
+        fail(f"cannot reach {base}: {e.reason}")
+
+
+def emit(obj):
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+META = "wb-checkout.json"  # stored inside DIR/.git (never tracked, never part of a patch)
+
+
+def checkout(dest):
+    """Materialize the base snapshot plus public tests; one initial commit is the diff base."""
+    repo = request("GET", "/repo")
+    run = request("GET", "/task")["run"]
+    acc = run.get("acceptance") or {}
+    public = (acc.get("public") or {}).get("files")
+    if not public:
+        fail("acceptance is not frozen yet (no public tests); wait for acceptance_frozen")
+    if os.path.exists(dest) and os.listdir(dest):
+        fail(f"{dest} exists and is not empty")
+    tests = {codetask.TESTS_DIR + path: text for path, text in public.items()}
+    try:
+        codetask.check_file_map(repo["files"], codetask.REPO_CAP, "repo")
+        if codetask.files_sha256(repo["files"]) != repo["sha256"]:
+            fail("base snapshot sha256 mismatch")
+        codetask.materialize({**repo["files"], **tests}, dest)
+        codetask.git(dest, "init", "-q", "-b", "main")
+        os.makedirs(os.path.join(dest, ".git", "info"), exist_ok=True)
+        with open(os.path.join(dest, ".git", "info", "exclude"), "a") as f:
+            f.write("__pycache__/\n*.pyc\n")
+        codetask.git(dest, "add", "-A")
+        codetask.git(dest, "commit", "-q", "-m", f"workbench base {repo['sha256'][:12]}")
+        commit = codetask.git(dest, "rev-parse", "HEAD").stdout.strip()
+    except codetask.PatchError as e:
+        fail(str(e))
+    meta = {"run_id": repo["run_id"], "base_sha256": repo["sha256"], "base_commit": commit,
+            "allowed_paths": repo["allowed_paths"], "public_tests": sorted(tests), "test_cmd": repo["test_cmd"]}
+    with open(os.path.join(dest, ".git", META), "w") as f:
+        json.dump(meta, f, sort_keys=True)
+    return {"dir": os.path.abspath(dest), **meta, "files": sorted(repo["files"])}
+
+
+def submit_patch(src, key, attempt, approach=None):
+    try:
+        with open(os.path.join(src, ".git", META)) as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        fail(f"{src} is not a `wb checkout` directory")
+    try:
+        codetask.git(src, "add", "-A")  # stage new files too, so the diff includes them
+        patch = codetask.git(src, "diff", "--cached", "--no-color", "--no-ext-diff", "--no-renames",
+                             meta["base_commit"]).stdout
+        codetask.git(src, "reset", "-q")  # leave the index as it was (worktree untouched)
+    except codetask.PatchError as e:
+        fail(str(e))
+    if not patch.strip():
+        fail("no changes against the base commit")
+    try:
+        paths = codetask.validate_patch(patch, meta["allowed_paths"])  # same check the server does
+    except codetask.PatchError as e:
+        fail(f"patch rejected locally: {e}")
+    sha = codetask.sha256_text(patch)
+    if attempt is None:  # a retry of an already accepted identical patch reuses its attempt (idempotent replay)
+        tl = request("GET", "/timeline")
+        prior = [e["payload"].get("attempt") for e in tl["events"]
+                 if e["kind"] == "candidate_ready" and e["payload"].get("sha256") == sha]
+        attempt = prior[-1] if prior else tl["run"]["candidates"] + 1
+    payload = {"attempt": attempt, "patch": patch, "sha256": sha,
+               "base_sha256": meta["base_sha256"]}
+    if approach is not None:
+        payload["plan"] = {"approach": approach}
+    out = request("POST", "/transition", {"target": "candidate_ready", "payload": payload, "key": key})
+    return {**out, "attempt": attempt, "sha256": payload["sha256"], "paths": paths, "bytes": len(patch.encode())}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="wb", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("whoami")
+    sub.add_parser("next")
+    ib = sub.add_parser("inbox")
+    ib.add_argument("--work", action="store_true", help="work items only (no chat)")
+    ib.add_argument("--watch", action="store_true", help="compact {count, keys} summary for the watch sidecar")
+    sh = sub.add_parser("show")
+    sh.add_argument("id", type=int, nargs="?", help="one of your inbox item ids")
+    sh.add_argument("--timeline", action="store_true")
+    ak = sub.add_parser("ack")
+    ak.add_argument("id", type=int)
+    sy = sub.add_parser("say")
+    sy.add_argument("text")
+    sy.add_argument("--key", required=True)
+    sm = sub.add_parser("submit")
+    sm.add_argument("target")
+    sm.add_argument("--json", dest="payload", required=True, help="payload as a JSON object")
+    sm.add_argument("--key", required=True)
+    sub.add_parser("repo")
+    sub.add_parser("contract")
+    spl = sub.add_parser("submit-plan")
+    spl.add_argument("--attempt", type=int, required=True)
+    spl.add_argument("--hypothesis", required=True)
+    spl.add_argument("--approach", required=True)
+    spl.add_argument("--verification", required=True)
+    spl.add_argument("--changes", default=None)
+    spl.add_argument("--evidence-seq", type=int, default=None, dest="evidence_seq")
+    spl.add_argument("--key", required=True)
+    co = sub.add_parser("checkout")
+    co.add_argument("dir")
+    sp = sub.add_parser("submit-patch")
+    sp.add_argument("dir")
+    sp.add_argument("--key", required=True)
+    sp.add_argument("--attempt", type=int)
+    sp.add_argument("--approach", help="public summary of this attempt (max 2048 bytes)")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "whoami":
+        emit(request("GET", "/whoami"))
+    elif args.cmd == "next":
+        emit(request("GET", "/next"))
+    elif args.cmd == "inbox" and args.watch:
+        print(json.dumps(request("GET", "/inbox/summary"), separators=(",", ":"), sort_keys=True))
+    elif args.cmd == "inbox":
+        emit(request("GET", "/inbox?work=1" if args.work else "/inbox"))
+    elif args.cmd == "show":
+        if args.id is not None:
+            out = request("GET", f"/inbox/{args.id}")
+            if args.timeline:
+                out["events"] = request("GET", "/timeline")["events"]
+            emit(out)
+        else:
+            emit(request("GET", "/timeline" if args.timeline else "/task"))
+    elif args.cmd == "ack":
+        emit(request("POST", "/ack", {"id": args.id}))
+    elif args.cmd == "say":
+        emit(request("POST", "/say", {"text": args.text, "key": args.key}))
+    elif args.cmd == "repo":
+        emit(request("GET", "/repo"))
+    elif args.cmd == "contract":
+        c = request("GET", "/next").get("contract")
+        if c is None:
+            print("wb: no workflow contract for your next step (plain run or no step pending)", file=sys.stderr)
+            return 1
+        sys.stdout.write(c["markdown"] if c["markdown"].endswith("\n") else c["markdown"] + "\n")
+    elif args.cmd == "submit-plan":
+        plan = {"hypothesis": args.hypothesis, "approach": args.approach, "verification": args.verification}
+        if args.changes is not None:
+            plan["changes"] = args.changes
+        payload = {"attempt": args.attempt, "plan": plan}
+        if args.evidence_seq is not None:
+            payload["evidence_seq"] = args.evidence_seq
+        emit(request("POST", "/transition", {"target": "plan_ready", "payload": payload, "key": args.key}))
+    elif args.cmd == "checkout":
+        emit(checkout(args.dir))
+    elif args.cmd == "submit-patch":
+        emit(submit_patch(args.dir, args.key, args.attempt, args.approach))
+    elif args.cmd == "submit":
+        try:
+            payload = json.loads(args.payload)
+        except ValueError as e:
+            fail(f"--json is not valid JSON: {e}")
+        if not isinstance(payload, dict):
+            fail("--json must be a JSON object")
+        emit(request("POST", "/transition", {"target": args.target, "payload": payload, "key": args.key}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

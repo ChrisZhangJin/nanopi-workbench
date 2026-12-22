@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Fake `nanopi -p` for tests (no model). Like a real agent it only uses `wb` (`wb next` loop) from PATH via its "bash tool".
+
+It writes a nanopi-style session transcript (tool_call/tool_result lines) to --session-file and prints a JSON
+envelope. Candidate 1 is deliberately wrong (40+1) and candidate 2 right (40+2) to exercise fail -> pass.
+It refuses to run if it sees inherited agent-mode variables or the admin token.
+"""
+import json, os, subprocess, sys
+
+args = sys.argv[1:]
+session = args[args.index("--session-file") + 1]
+assert "--skill" in args and "-p" in args
+for bad in ("NANOPI_AGENT_ID", "NANOPI_PARENT_PID", "NANOPI_ROLE", "NANOPI_BRIEF", "WB_ADMIN_TOKEN"):
+    if bad in os.environ:
+        sys.exit(f"fake nanopi: inherited {bad}")
+prompt = sys.stdin.read()
+log = [{"type": "session", "version": 2}, {"type": "message", "role": "user", "content": prompt}]
+
+
+def bash(command):
+    log.append({"type": "tool_call", "tool_name": "bash", "arguments": {"command": command}})
+    out = subprocess.run(command, shell=True, capture_output=True, text=True)
+    log.append({"type": "tool_result", "content": out.stdout + out.stderr, "is_error": out.returncode != 0})
+    if out.returncode:
+        sys.exit(f"fake nanopi: {command} failed: {out.stderr}")
+    return json.loads(out.stdout)
+
+
+with open("argv.txt", "w") as f:  # cwd is the wake dir; lets tests see passthrough flags
+    f.write(json.dumps(args))
+nxt = bash("wb next")
+while nxt["item"]:
+    item, n = nxt["item"], nxt["run"]["candidates"] + 1
+    assert any(s["target"] == "candidate_ready" for s in nxt["submit"]), nxt
+    assert "expected" not in json.dumps(nxt)  # E must never see the private acceptance
+    cand = {"attempt": n, "candidate": {"operation": "add", "a": 40, "b": n}}
+    # one chained command, like the skill teaches: submit && ack && next
+    nxt = bash(f"wb submit candidate_ready --json '{json.dumps(cand)}' --key {item['key']} >/dev/null "
+               f"&& wb ack {item['id']} >/dev/null && wb next")
+log.append({"type": "message", "role": "assistant", "content": "inbox handled"})
+with open(session, "w") as f:
+    f.write("\n".join(json.dumps(r) for r in log) + "\n")
+print(json.dumps({"status": "completed", "model": "fake", "usage": {"input_tokens": 0, "output_tokens": 0}}))

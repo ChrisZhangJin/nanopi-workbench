@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Fake `nanopi -p` for code-run tests (no model). Role comes from `wb whoami` (its own WB_TOKEN).
+
+V: freezes the fixture acceptance on task_submitted; on evidence_ready applies the pass rule (status ok and every
+suite exit 0). E: on acceptance_frozen / verdict_fail, `wb checkout`, scripted patch (bad, then good), `git apply`,
+`wb submit-patch`, ack, next. Everything goes through `wb` from PATH, like a real agent. It refuses inherited agent
+variables and any WB_* other than WB_URL/WB_TOKEN, and writes the env it saw to env.json in its wake dir.
+"""
+import json, os, subprocess, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+FIXTURE = os.path.join(HERE, "..", "fixtures", "textstats")
+args = sys.argv[1:]
+session = args[args.index("--session-file") + 1]
+WAKE_DIR = os.path.dirname(os.path.abspath(session))
+assert "--skill" in args and "-p" in args and "--tools" not in args
+for bad in ("NANOPI_AGENT_ID", "NANOPI_PARENT_PID", "NANOPI_ROLE", "NANOPI_BRIEF", "WB_ADMIN_TOKEN"):
+    if bad in os.environ:
+        sys.exit(f"fake nanopi: inherited {bad}")
+wb_env = {k: v for k, v in os.environ.items() if k.startswith("WB_") or k.startswith("NANOPI_")}
+if set(wb_env) - {"WB_URL", "WB_TOKEN", "NANOPI_PROFILE"}:  # NANOPI_PROFILE is the one kept on purpose
+    sys.exit(f"fake nanopi: unexpected {sorted(set(wb_env) - {'WB_URL', 'WB_TOKEN', 'NANOPI_PROFILE'})}")
+with open(os.path.join(WAKE_DIR, "argv.json"), "w") as f:  # what nanopi actually received, for the model check
+    json.dump(args, f)
+with open(os.path.join(WAKE_DIR, "env.json"), "w") as f:
+    json.dump(wb_env, f, sort_keys=True)
+prompt = sys.stdin.read()
+log = [{"type": "session", "version": 2}, {"type": "message", "role": "user", "content": prompt}]
+
+
+def bash(command):
+    log.append({"type": "tool_call", "tool_name": "bash", "arguments": {"command": command}})
+    out = subprocess.run(command, shell=True, capture_output=True, text=True)
+    log.append({"type": "tool_result", "content": out.stdout + out.stderr, "is_error": out.returncode != 0})
+    if out.returncode:
+        sys.exit(f"fake nanopi: {command} failed: {out.stderr}")
+    return json.loads(out.stdout) if out.stdout.strip().startswith("{") else out.stdout
+
+
+def wbx(*args):
+    """Call `wb` by argv (no shell quoting: payloads contain quotes). Output is parsed when it is JSON."""
+    out = subprocess.run(["wb", *args], capture_output=True, text=True)
+    if out.returncode:
+        sys.exit(f"fake nanopi: wb {args[0]} failed: {out.stderr}")
+    return out.stdout
+
+
+def read_files(root):
+    files = {}
+    for dp, _, names in os.walk(root):
+        for n in names:
+            p = os.path.join(dp, n)
+            with open(p) as f:
+                files[os.path.relpath(p, root)] = f.read()
+    return files
+
+
+role = bash("wb whoami")["role"]
+nxt = bash("wb next")
+while nxt["item"]:
+    item = nxt["item"]
+    text = json.dumps(nxt)
+    assert "test_holdout" not in text and "private" not in text or role == "V", "holdout leaked to E"
+    if role == "V" and item["kind"] == "task_submitted":
+        acc = {"public": {"files": read_files(os.path.join(FIXTURE, "acceptance", "public"))},
+               "private": {"files": read_files(os.path.join(FIXTURE, "acceptance", "private"))},
+               "pass_rule": "all suites pass"}
+        wbx("submit", "acceptance_frozen", "--json", json.dumps(acc), "--key", f"item-{item['id']}")
+    elif role == "V" and item["kind"] == "evidence_ready":
+        ev = nxt["event"]["payload"]
+        ok = ev["status"] == "ok" and all(s["exit_code"] == 0 for s in ev["suites"].values())
+        verdict = {"verdict": "pass" if ok else "fail", "reasons": [] if ok else ["suite failed"]}
+        wbx("submit", "verdict", "--json", json.dumps(verdict), "--key", f"item-{item['id']}")
+    elif role == "E" and item["kind"] in ("acceptance_frozen", "verdict_fail"):
+        attempt = nxt["run"]["candidates"] + 1
+        patch = os.path.join(FIXTURE, "scripted", "patch_bad.diff" if attempt == 1 else "patch_good.diff")
+        dest = os.path.join(os.getcwd(), f"checkout-{item['id']}")
+        bash(f"wb checkout {dest} >/dev/null && cd {dest} && git apply {patch}")
+        bash(f"wb submit-patch {dest} --key item-{item['id']} --attempt {attempt} >/dev/null")
+    else:
+        sys.exit(f"fake nanopi: unexpected item {item['kind']} for {role}")
+    wbx("ack", str(item["id"]))
+    nxt = bash("wb next")
+log.append({"type": "message", "role": "assistant", "content": "inbox handled"})
+with open(session, "w") as f:
+    f.write("\n".join(json.dumps(r) for r in log) + "\n")
+print(json.dumps({"status": "completed", "model": "fake", "usage": {"input_tokens": 0, "output_tokens": 0}}))

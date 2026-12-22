@@ -1,0 +1,36 @@
+diff --git a/durafmt/core.py b/durafmt/core.py
+index 0b3d259..baee795 100644
+--- a/durafmt/core.py
++++ b/durafmt/core.py
+@@ -1,4 +1,5 @@
+ """Duration helpers. See TASK.md for the specification."""
++import re
+ 
+ UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+ 
+@@ -8,19 +9,19 @@ def humanize(seconds):
+     days, rest = divmod(seconds, 86400)
+     hours, rest = divmod(rest, 3600)
+     minutes, secs = divmod(rest, 60)
+-    return f"{days}d {hours}h {minutes}m {secs}s"
++    parts = [f"{n}{u}" for n, u in ((days, "d"), (hours, "h"), (minutes, "m"), (secs, "s")) if n]
++    return " ".join(parts)
+ 
+ 
+ def parse_duration(text):
+     """Total seconds of a text such as '1h 30m'."""
+-    total = 0
+-    for part in text.split(" "):
+-        total += int(part[:-1]) * UNITS[part[-1]]
+-    return total
++    return sum(int(n) * UNITS[u] for n, u in re.findall(r"(\d+)\s*([dhms])", text))
+ 
+ 
+ def short_clock(seconds):
+     """Format whole seconds as a clock, e.g. '1:02:05'."""
+     hours, rest = divmod(seconds, 3600)
+     minutes, secs = divmod(rest, 60)
+-    return f"{hours}:{minutes}:{secs}"
++    if hours:
++        return f"{hours}:{minutes:02d}:{secs:02d}"
++    return f"{minutes:02d}:{secs:02d}"

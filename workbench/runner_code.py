@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Trusted runner for code runs: apply the candidate patch to a temp copy of the base snapshot and run the public
+and holdout unittest suites inside a locked-down docker container. Candidate code never runs on the host.
+
+Used by worker.py (role runner) for runs with kind "code". It reads only through `wb` data (run view, /repo,
+timeline) handed in by the worker. If docker (or the local image) is unavailable, evidence is posted with
+status "inconclusive" and nothing is executed.
+"""
+import hashlib, json, os, re, shutil, subprocess, tempfile, time, uuid
+import codetask
+
+RUNNER_VERSION = "runner_code/1"
+DISCOVER_CMD = ["python", "-m", "unittest", "discover", "-s", "/work/tests", "-t", "/work/tests", "-v"]
+IMAGE = os.environ.get("WB_RUNNER_IMAGE", "python:3.11-slim")
+TIMEOUT_S = 60
+# Total wall-clock for one freeze's discovery (both suites, cold docker included). Must stay below wb's POST
+# /transition timeout (wb.TRANSITION_TIMEOUT_S), so a freeze answers before the client gives up.
+DISCOVERY_BUDGET_S = 45
+TAIL_BYTES = 2000
+OUTPUT_CAP = 1024 * 1024  # bytes of container output kept for hashing
+LIMITS = {"cpus": "1", "memory": "256m", "pids": "64"}
+_DISCOVERY_CACHE = {}  # per-process: discover() results keyed by input sha256s
+
+
+def docker_bin():
+    return os.environ.get("WB_DOCKER", "docker")
+
+
+def docker_available():
+    """True only if the daemon answers and the image is already local (never pulls)."""
+    try:
+        for args in (["info", "--format", "{{.ServerVersion}}"], ["image", "inspect", "--format", "{{.Id}}", IMAGE]):
+            if subprocess.run([docker_bin(), *args], capture_output=True, timeout=20).returncode != 0:
+                return False
+        return True
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# collect only: load the suite and count tests (import failures are counted apart); no test method runs
+COLLECT_CODE = (
+    "import json, unittest\n"
+    "def _walk(s):\n"
+    "    for t in s:\n"
+    "        yield from (_walk(t) if isinstance(t, unittest.TestSuite) else [t])\n"
+    "tests = list(_walk(unittest.defaultTestLoader.discover('/work/tests', top_level_dir='/work/tests')))\n"
+    "bad = sum(type(t).__name__ == '_FailedTest' for t in tests)\n"
+    "print('WB_COLLECT ' + json.dumps({'collected': len(tests) - bad, 'import_errors': bad}))\n"
+)
+
+
+def docker_argv(name, repo_dir, tests_dir, command=None):
+    """The exact container command for one suite. Network none, read-only rootfs and mounts, nobody user,
+    no capabilities, no new privileges, cpu/memory/pids caps, a small noexec tmpfs, never pulls."""
+    return [docker_bin(), "run", "--rm", "--name", name, "--pull", "never",
+            "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+            "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--cpus", LIMITS["cpus"], "--memory", LIMITS["memory"], "--memory-swap", LIMITS["memory"],
+            "--pids-limit", LIMITS["pids"], "--ulimit", "nofile=256:256",
+            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH=/work/repo", "-e", "HOME=/tmp",
+            "-v", f"{repo_dir}:/work/repo:ro", "-v", f"{tests_dir}:/work/tests:ro", "-w", "/work/repo",
+            IMAGE, *(command or DISCOVER_CMD)]
+
+
+_RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
+_RESULT = re.compile(r"^(OK|FAILED)(?: \(([^)]*)\))?\s*$", re.M)
+
+
+def parse_unittest(output):
+    """Counts from the unittest summary ('Ran N tests', 'OK'/'FAILED (failures=a, errors=b, skipped=c)')."""
+    ran = _RAN.findall(output)
+    counts = {"run": int(ran[-1]) if ran else 0, "failures": 0, "errors": 0, "skipped": 0}
+    res = _RESULT.findall(output)
+    if res:
+        for part in (res[-1][1] or "").split(","):
+            k, _, v = part.strip().partition("=")
+            if k in ("failures", "errors", "skipped") and v.isdigit():
+                counts[k] = int(v)
+    counts["summary"] = res[-1][0] if res else None
+    return counts
+
+
+def run_container(argv, name, timeout):
+    """Run one container with a host-side timeout (container killed on expiry).
+    Returns (output bytes, exit code, timed_out, duration_s)."""
+    start = time.monotonic()
+    timed_out = False
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        subprocess.run([docker_bin(), "kill", name], capture_output=True, timeout=30)
+        # a container still in "created" state (never started) survives `kill` and `--rm`: force-remove it too
+        subprocess.run([docker_bin(), "rm", "-f", name], capture_output=True, timeout=30)
+        proc.kill()
+        out, _ = proc.communicate()
+    return (out or b"")[:OUTPUT_CAP], proc.returncode, timed_out, round(time.monotonic() - start, 3)
+
+
+def collect_suite(repo_dir, tests_dir, timeout=TIMEOUT_S):
+    """Dry discovery of one suite in the runner's container settings: {collected, import_errors}."""
+    name = f"wb-collect-{uuid.uuid4().hex[:12]}"
+    out, code, timed_out, _ = run_container(
+        docker_argv(name, repo_dir, tests_dir, command=["python", "-c", COLLECT_CODE]), name, timeout)
+    if timed_out:
+        raise codetask.PatchError("acceptance discovery timed out")
+    text = out.decode("utf-8", "replace")
+    m = re.search(r"^WB_COLLECT (\{.*\})\s*$", text, re.M)
+    if not m:
+        raise codetask.PatchError(f"acceptance discovery failed (exit {code}): {text[-300:]}")
+    return json.loads(m.group(1))
+
+
+def discover(base_files, public_files, private_files, available=None, budget=None):
+    """Freeze-time check: each acceptance suite must import cleanly and collect >0 tests. Docker: dry collect-only
+    on the BASE repo (no candidate, nothing runs). Without docker: ast-only static check. Returns the record.
+    Results are cached per process by the sha256 of the inputs (deterministic), so a repeat freeze is fast."""
+    suites = (("public", public_files), ("holdout", private_files))
+    if available is None:
+        available = docker_available()
+    key = (codetask.files_sha256(base_files), codetask.files_sha256(public_files),
+           codetask.files_sha256(private_files), bool(available))
+    if key in _DISCOVERY_CACHE:
+        return dict(_DISCOVERY_CACHE[key])
+    if not available:
+        out = {"mode": "static", **{n: codetask.static_test_counts(f, n) for n, f in suites}}
+        _DISCOVERY_CACHE[key] = out
+        return dict(out)
+    deadline = time.monotonic() + (DISCOVERY_BUDGET_S if budget is None else budget)
+    work = tempfile.mkdtemp(prefix="wb-discover-")
+    try:
+        os.chmod(work, 0o755)
+        repo_dir = os.path.join(work, "repo")
+        codetask.materialize(base_files, repo_dir)
+        out = {"mode": "docker"}
+        for name, files in suites:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise codetask.PatchError("acceptance discovery timed out (budget spent); nothing was frozen, "
+                                          "retry the freeze with the same key")
+            tests_dir = os.path.join(work, f"tests-{name}")
+            codetask.materialize(files, tests_dir)
+            res = collect_suite(repo_dir, tests_dir, timeout=left)
+            if res["import_errors"]:
+                raise codetask.PatchError(f"acceptance discovery: {name} suite fails to import "
+                                          f"({res['import_errors']} import error(s)); nothing was frozen")
+            if res["collected"] == 0:
+                raise codetask.PatchError(f"acceptance discovery: {name} suite collected 0 tests; files must be "
+                                          f"bare test_*.py with unittest TestCase classes and test_ methods")
+            out[name] = res["collected"]
+        _DISCOVERY_CACHE[key] = out
+        return dict(out)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def run_suite(repo_dir, tests_dir, timeout=TIMEOUT_S):
+    """Run one suite in a container with a host-side timeout (container killed on expiry)."""
+    name = f"wb-run-{uuid.uuid4().hex[:12]}"
+    out, exit_code, timed_out, duration = run_container(docker_argv(name, repo_dir, tests_dir), name, timeout)
+    text = out.decode("utf-8", "replace")
+    counts = parse_unittest(text)
+    exit_code = exit_code if not timed_out else 124
+    status = "timeout" if timed_out else ("ok" if counts["summary"] is not None or exit_code == 0 else "error")
+    return {"status": status, "exit_code": exit_code, "run": counts["run"], "failures": counts["failures"],
+            "errors": counts["errors"], "skipped": counts["skipped"], "duration_s": duration,
+            "timed_out": timed_out, "output_sha256": hashlib.sha256(out).hexdigest(), "output_bytes": len(out),
+            "output_tail": text[-TAIL_BYTES:]}
+
+
+def not_run(reason):
+    return {"status": "not_run", "exit_code": None, "run": 0, "failures": 0, "errors": 0, "reason": reason}
+
+
+def isolation():
+    return {"mode": "docker", "image": IMAGE, "network": "none", "read_only_rootfs": True, "user": "65534:65534",
+            "cap_drop": "ALL", "cpus": LIMITS["cpus"], "memory": LIMITS["memory"], "pids_limit": LIMITS["pids"],
+            "timeout_s": TIMEOUT_S, "mounts": {"/work/repo": "ro", "/work/tests": "ro"}}
+
+
+def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
+    """Build the evidence_ready payload for one candidate. run: runner's run view (includes private)."""
+    acc = run["acceptance"]
+    ev = {"candidate_sha256": candidate.get("sha256"), "attempt": candidate.get("attempt"),
+          "base_sha256": repo["sha256"], "runner_version": RUNNER_VERSION, "isolation": isolation(),
+          "acceptance_sha256": {"public": acc["public"].get("sha256"), "holdout": acc["private"].get("sha256")}}
+    patch = candidate.get("patch")
+    try:  # independent re-check: never trust the server's earlier validation alone
+        if codetask.files_sha256(repo["files"]) != repo["sha256"]:
+            raise codetask.PatchError("base snapshot sha256 mismatch")
+        if codetask.sha256_text(patch or "") != candidate.get("sha256"):
+            raise codetask.PatchError("candidate sha256 mismatch")
+        codetask.validate_patch(patch, repo["allowed_paths"])
+    except codetask.PatchError as e:
+        return {**ev, "status": "patch_rejected", "reason": str(e)[:300],
+                "suites": {"public": not_run("patch rejected"), "holdout": not_run("patch rejected")}}
+    if available is None:
+        available = docker_available()
+    if not available:
+        return {**ev, "status": "inconclusive", "reason": "docker or image unavailable; candidate not executed",
+                "suites": {"public": not_run("no sandbox"), "holdout": not_run("no sandbox")}}
+    work = tempfile.mkdtemp(prefix="wb-runner-")
+    try:
+        os.chmod(work, 0o755)
+        repo_dir = os.path.join(work, "repo")
+        codetask.materialize(repo["files"], repo_dir)
+        try:
+            codetask.apply_patch(repo_dir, patch)  # git apply --check, then apply (file rewrite only)
+        except codetask.PatchError as e:
+            return {**ev, "status": "patch_rejected", "reason": str(e)[:300],
+                    "suites": {"public": not_run("patch rejected"), "holdout": not_run("patch rejected")}}
+        for dirpath, dirnames, names in os.walk(repo_dir):  # world-readable for uid 65534, read-only mount
+            for n in dirnames:
+                os.chmod(os.path.join(dirpath, n), 0o755)
+            for n in names:
+                os.chmod(os.path.join(dirpath, n), 0o644)
+        suites = {}
+        for name, files in (("public", acc["public"]["files"]), ("holdout", acc["private"]["files"])):
+            tests_dir = os.path.join(work, f"tests-{name}")
+            codetask.materialize(files, tests_dir)
+            suites[name] = run_suite(repo_dir, tests_dir, timeout)
+        status = "ok" if all(s["status"] != "error" for s in suites.values()) else "inconclusive"
+        empty = sorted(n for n, s in suites.items() if not s.get("run"))
+        if empty:  # a suite that ran no tests proves nothing, whatever its exit code
+            for n in empty:
+                suites[n]["reason"] = "no tests ran"
+            return {**ev, "status": "inconclusive", "reason": "no tests ran", "suites": suites}
+        return {**ev, "status": status, "suites": suites}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def verdict(evidence):
+    """pass_rule 'all suites pass': status ok and every suite exit_code 0 (and at least one test run)."""
+    suites = evidence.get("suites") or {}
+    reasons = [f"{n}: exit_code {s.get('exit_code')} ({s.get('status')})" for n, s in sorted(suites.items())
+               if s.get("exit_code") != 0 or not s.get("run")]
+    if evidence.get("status") != "ok":
+        reasons.insert(0, f"evidence status {evidence.get('status')}")
+    return {"verdict": "fail" if reasons else "pass", "reasons": reasons, "pass_rule": "all suites pass"}

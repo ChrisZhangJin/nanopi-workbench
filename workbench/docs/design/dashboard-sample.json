@@ -1,0 +1,170 @@
+{
+  "candidates": [
+    {
+      "at": 1797825538.5113049,
+      "attempt": 1,
+      "sha256": "f92a35aaf817",
+      "size": 459
+    },
+    {
+      "at": 1797825542.249939,
+      "attempt": 2,
+      "sha256": "a6970c7659ea",
+      "size": 1024
+    }
+  ],
+  "chat": [],
+  "evidence": [
+    {
+      "at": 1797825540.7055254,
+      "attempt": 1,
+      "holdout": {
+        "failed": 4,
+        "passed": false,
+        "run": 4
+      },
+      "public": {
+        "duration_s": 0.657,
+        "errors": 0,
+        "exit_code": 0,
+        "failures": 0,
+        "run": 3
+      },
+      "reason": null,
+      "status": "ok"
+    },
+    {
+      "at": 1797825544.4325948,
+      "attempt": 2,
+      "holdout": {
+        "failed": 0,
+        "passed": true,
+        "run": 4
+      },
+      "public": {
+        "duration_s": 0.691,
+        "errors": 0,
+        "exit_code": 0,
+        "failures": 0,
+        "run": 3
+      },
+      "reason": null,
+      "status": "ok"
+    }
+  ],
+  "reveal": false,
+  "roles": {
+    "E": {
+      "info_pending": 0,
+      "last_ack_at": 1797825542.3747559,
+      "last_activity_at": 1797825542.3747559,
+      "last_say_at": null,
+      "last_submit_at": 1797825542.2587245,
+      "seconds_since_activity": 4.1,
+      "unacked": 0,
+      "work_pending": 0
+    },
+    "V": {
+      "info_pending": 0,
+      "last_ack_at": 1797825545.2046273,
+      "last_activity_at": 1797825545.2046273,
+      "last_say_at": null,
+      "last_submit_at": 1797825545.0962722,
+      "seconds_since_activity": 1.3,
+      "unacked": 0,
+      "work_pending": 0
+    },
+    "runner": {
+      "info_pending": 0,
+      "last_ack_at": 1797825544.546147,
+      "last_activity_at": 1797825544.546147,
+      "last_say_at": null,
+      "last_submit_at": 1797825544.4405675,
+      "seconds_since_activity": 1.9,
+      "unacked": 0,
+      "work_pending": 0
+    }
+  },
+  "run": {
+    "candidates": 2,
+    "created": 1797825535.897995,
+    "id": "dbcc14d7f7d9",
+    "kind": "code",
+    "last_event_at": 1797825545.0887783,
+    "max_candidates": 3,
+    "state": "awaiting_decision",
+    "task": "# Task: fix textstats\n\n`textstats/core.py` has bugs. Make it follow this specification (stdlib only, keep the public API):\n\n- A **word** is a maximal run of letters, digits or apostrophes (`'`). Everything else (spaces, tabs,\n  newlines, punctuation) separates words. Words are compared lowercased. `words(text)` returns them in order.\n- `word_count(text)` is the number of words. Empty or whitespace/punctuation-only text has 0 words.\n- `top_words(text, n)` returns the `n` most frequent words as `(word, count)` pairs, highest count first;\n  **ties are ordered alphabetically**. Fewer than `n` distinct words returns all of them; `n <= 0` returns `[]`.\n- `average_word_length(text)` is the mean length of the words; **0.0 when there are no words**.\n\nOnly change files under `textstats/`. Tests live in `tests/` and must not be modified.\n"
+  },
+  "timeline": [
+    {
+      "actor": "human",
+      "at": 1797825535.8981311,
+      "kind": "task_submitted",
+      "seq": 1,
+      "summary": "{\"base_sha256\": \"b4a24822fa891430c1115a42ef99413ce43dcb2aba412fa339b8fcb0b03351af\", \"fixture\": \"textstats\", \"kind\": \"cod"
+    },
+    {
+      "actor": "V",
+      "at": 1797825537.7041316,
+      "kind": "acceptance_frozen",
+      "seq": 2,
+      "summary": "{\"public\": {\"collected\": 3, \"discovery\": \"docker\", \"files\": {\"test_public_words.py\": \"import unittest\\n\\nfrom textstats "
+    },
+    {
+      "actor": "E",
+      "at": 1797825538.5113049,
+      "kind": "candidate_ready",
+      "seq": 3,
+      "summary": "{\"attempt\": 1, \"base_sha256\": \"b4a24822fa891430c1115a42ef99413ce43dcb2aba412fa339b8fcb0b03351af\", \"patch\": \"diff --git a"
+    },
+    {
+      "actor": "runner",
+      "at": 1797825540.7055254,
+      "kind": "evidence_ready",
+      "seq": 4,
+      "summary": "{\"attempt\": 1, \"candidate_sha256\": \"f92a35aaf817b4616b61ce7f2c1055aa6ddfd65e7a45253e4fb346435bd22465\", \"isolation\": {\"ca"
+    },
+    {
+      "actor": "V",
+      "at": 1797825541.3965678,
+      "kind": "verdict_fail",
+      "seq": 5,
+      "summary": "{\"for_e\": {\"attempt\": 1, \"candidate_sha256\": \"f92a35aaf817b4616b61ce7f2c1055aa6ddfd65e7a45253e4fb346435bd22465\", \"eviden"
+    },
+    {
+      "actor": "E",
+      "at": 1797825542.249939,
+      "kind": "candidate_ready",
+      "seq": 6,
+      "summary": "{\"attempt\": 2, \"base_sha256\": \"b4a24822fa891430c1115a42ef99413ce43dcb2aba412fa339b8fcb0b03351af\", \"patch\": \"diff --git a"
+    },
+    {
+      "actor": "runner",
+      "at": 1797825544.4325948,
+      "kind": "evidence_ready",
+      "seq": 7,
+      "summary": "{\"attempt\": 2, \"candidate_sha256\": \"a6970c7659ea9e4ddd79c5b068af52664b462afdc38c6656c9ddaf4a2fa7a81d\", \"isolation\": {\"ca"
+    },
+    {
+      "actor": "V",
+      "at": 1797825545.0887783,
+      "kind": "awaiting_decision",
+      "seq": 8,
+      "summary": "{\"for_e\": {\"attempt\": 2, \"candidate_sha256\": \"a6970c7659ea9e4ddd79c5b068af52664b462afdc38c6656c9ddaf4a2fa7a81d\", \"eviden"
+    }
+  ],
+  "verdicts": [
+    {
+      "actor": "V",
+      "at": 1797825541.3965678,
+      "reason": null,
+      "verdict": "fail"
+    },
+    {
+      "actor": "V",
+      "at": 1797825545.0887783,
+      "reason": null,
+      "verdict": "pass"
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+# Dual-flywheel localhost POC (pull-inbox)
+
+Python 3.12 stdlib only; no model credentials, no third-party packages. Containers only for the code-task runner (`python:3.11-slim`, already local, never pulled). The server binds to loopback only.
+
+Agents are clients that **pull**. The workbench never launches or pushes to agents. Each run has one token per role (E, V, runner, human) carrying scopes; the server derives the role from the token. Each role has an inbox: an accepted transition writes the next role's item in the same SQLite commit. Items are redelivered until acked. See [docs/design/pull-inbox-poc.md](docs/design/pull-inbox-poc.md) for the full design and deferred items.
+
+## Run the demo
+
+```sh
+python3 -B demo.py                          # exit 0 when fail -> pass ends in awaiting_decision
+python3 -B -m unittest -v test_workbench.py
+```
+
+`demo.py` starts `workbench.py` on `127.0.0.1` with an ephemeral port and a temp SQLite file (printed as `database`). It creates a run with the admin token, posts one human chat, then polls V, E, and the runner through `./wb` as client subprocesses until the inbox is drained. The demo prints and asserts `fail -> pass`; nothing is adopted or merged.
+
+## Start a server, create a run, get tokens
+
+```sh
+export WB_ADMIN_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(16))')"
+python3 workbench.py /tmp/wb.sqlite 8765 &        # prints the port; here 8765
+curl -s -X POST http://127.0.0.1:8765/runs -H "Authorization: Bearer $WB_ADMIN_TOKEN" \
+     -H 'Content-Type: application/json' -d '{"task":"add two fixed numbers","max_candidates":2}'
+```
+
+The response contains `run_id` and `tokens` (`E`, `V`, `runner`, `human`). Give each agent only its own token:
+
+```sh
+export WB_URL=http://127.0.0.1:8765 WB_TOKEN=<tokens.V>
+./wb whoami./wb next                  # one call: first unacked work item + event + run + allowed submit targets + pending chat (acked); work is never acked
+./wb inbox                 # work items + chat items (info: true); "work" counts work only
+./wb inbox --work          # work items only (used by pre-checks)
+./wb show 1                # one of your own inbox items with its role-filtered event (404 otherwise)
+./wb show --timeline
+./wb ack 1
+./wb submit acceptance_frozen --json '{"public":{...},"private":{...}}' --key item-1
+./wb say "status update" --key s1
+```
+
+`WB_ADMIN_TOKEN` is only needed to create runs. Never print or commit tokens.
+
+## Code tasks (kind `code`)
+
+```sh
+python3 -B demo_code.py      # exit 0: patch_bad fails the holdout, patch_good passes, awaiting_decision
+curl -s -X POST http://127.0.0.1:8765/runs -H "Authorization: Bearer $WB_ADMIN_TOKEN" \
+     -H 'Content-Type: application/json' -d '{"kind":"code","fixture":"textstats","max_candidates":3}'
+```
+
+The server loads `fixtures/<fixture>/repo/` (file map, 256 KiB cap, sha256 over canonical JSON), `TASK.md` (becomes `run.task`) and `fixture.json` (`allowed_paths`, `test_cmd`). The run view gains `kind` and `code` (`fixture`, `base_sha256`, `files`, `allowed_paths`, `test_cmd`, `patch_cap`); `GET /repo` (`wb repo`) returns the snapshot.
+
+Flow (same `RULES` and inbox routing as the toy run):
+
+1. V freezes `{"public":{"files":{...}},"private":{"files":{...}},"pass_rule":"all suites pass"}`. Keys are **bare file names** `test_[A-Za-z0-9_]+.py` with no directory part (`tests/` is added automatically by `wb checkout` and the runner; `tests/test_x.py` is refused with 400). Public and private names must differ. On freeze the server dry-collects both suites on the base repo in the runner's container settings (collect only, nothing runs) and refuses a suite that imports badly or collects 0 tests (400). Without docker it falls back to an ast check (`discovery: static`). The counts are recorded: V sees both, E sees the public count and the holdout count only. The server adds sha256 per half and a public holdout summary `{files:N, sha256, collected}` (no names); E never sees private names or content.
+2. E: `wb checkout DIR` (base repo + public tests under `tests/`, `git init` + one commit; refused before acceptance is frozen), edit, run `test_cmd` locally, `wb submit-patch DIR --key K [--attempt N]` (stages all changes incl. new files, `git diff` vs the base commit, posts `{attempt, patch, sha256, base_sha256}`).
+3. Server rejects patches over 128 KiB, binary diffs, symlink/submodule modes, absolute or `..` paths, `.git`, any test path (`tests/`, `test_*.py`, `*_test.py`, `conftest.py`), paths outside `allowed_paths`, wrong `sha256`/`base_sha256`/`attempt`, and anything `git apply --check` refuses on a temp copy.
+4. The runner (`worker.py runner` -> `runner_code.py`) re-validates, applies the patch in a temp copy and runs each suite in its own container (below); it posts `evidence_ready` `{status: ok|inconclusive|patch_rejected, candidate_sha256, attempt, base_sha256, acceptance_sha256, runner_version, isolation, suites:{public, holdout}}`, each suite `{status, exit_code, run, failures, errors, skipped, duration_s, timed_out, output_sha256, output_bytes, output_tail}`.
+5. V applies the pass rule (status ok, every suite exit 0 and run > 0) -> `verdict` `{verdict, reasons}`; any suite with 0 tests makes the evidence `inconclusive` with `reason: no tests ran`, whatever the exit code. Fail under the cap goes back to E; pass or cap -> `awaiting_decision`.
+6. Identical candidates are refused: a `candidate_ready` whose patch sha256 equals an earlier candidate of the run gets 409 `duplicate candidate: identical to attempt N; change the patch before resubmitting`. It does not use the cap and stores no idempotency result (a replay of the same key and body still returns the original result).
+
+**Optional Lark handoff alert:** Set `WB_LARK_WEBHOOK_URL` to a Lark/Feishu custom bot HTTPS webhook on `open.larksuite.com` or `open.feishu.cn` before starting the server. It is off by default. Optionally set `WB_DASHBOARD_BASE_URL` to the tokenless dashboard origin; recipients must authenticate separately. Only terminal events committed while enabled are queued; existing history is not backfilled. A background outbox retries failures up to five times. A crash or uncertain network response after delivery can cause duplicates; exactly-once delivery is not guaranteed. Alerts contain only run ID, verdict, handoff reason, attempt and optional link, not test details. No approval or merge is performed.
+
+**Human decision relayed by V (opt-in).** `POST /runs` with `"human_gate":"v_relay"` (code runs; `resident_setup.py` sets it). This deliberately replaces the earlier "no agent token may adopt" rule for such runs: **the server cannot verify the human**, so each record carries `relayed_by: "V"`, `human_verified: false` and a label. When the run reaches `awaiting_decision` (pass, or cap used up), V gets a work item; it shows the human a Chinese summary in its TUI, waits, then submits `human_decision` `{decision: adopt|reject, reason, human_reply, candidate_sha256}`. `adopt` needs a last verdict of `pass` and ends in `adopted` (nothing is applied or merged). `reject` needs a reason: under the cap the state is `decision_rejected` and E retries with that reason (the verbatim reply is not forwarded to E); otherwise `rejected`. The decision item cannot be acked without a decision; restarting V's session presents it again. Scripted clients never answer it.
+
+**Public plan summaries:** V may include `"plan":{"strategy":"...","criteria":"..."}` in acceptance, and E may pass `--approach "..."` to `wb submit-patch`. Each nonempty field is limited to 2048 UTF-8 bytes. These are intentional public summaries, not private tests or reasoning; the pass rule remains unchanged.
+
+What E sees (timeline, `/next`, `wb show ID`): `evidence_ready` = `{status, reason?, candidate_sha256, attempt, isolation, suites:{public:{...full public fields...}, holdout:{passed, run, failed}}}`. On `verdict_fail` E gets the public-safe feedback `for_e` = `{evidence_seq, status, reason, candidate_sha256, attempt, suites:{public:{exit_code, run, failures, errors, output_tail}, holdout:{passed, run, failed}}}`; V's free-text `reasons` and any holdout name, output or hash are never forwarded. V, runner and human see everything.
+
+### Runner isolation
+
+`docker run --rm --pull never --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --cpus 1 --memory 256m --memory-swap 256m --pids-limit 64 --ulimit nofile=256:256 -v <repo>:/work/repo:ro -v <tests>:/work/tests:ro python:3.11-slim python -m unittest discover -s /work/tests -t /work/tests`, one container per suite, 60 s host-side timeout (`docker kill`, exit 124). Public and holdout tests are separate temp dirs; the evidence store is never mounted. If the daemon or the local image is unavailable the runner posts `status: inconclusive` and runs nothing; candidate code never runs on the host (patching is `git apply`, a file rewrite).
+
+**Not isolated yet:** E, V, runner and the server are same-UID host processes (E's shell could read the SQLite DB, the fixture's holdout files on disk, or other roles' tokens if it finds them); the runner trusts the docker daemon (docker-group access is root-equivalent) and the image; agents share the host network and loopback server; the holdout `sha256` is public by design (commitment, not secrecy).
+
+## nanopi watch sidecar
+
+A nanopi `[[watch]]` sidecar polls cheaply (no model tokens) and only nudges the session to run `wb next`. Give it a **watch token**, not the role token:
+
+```toml
+[[watch]]
+name     = "workbench"
+command  = "WB_TOKEN=$WB_WATCH_TOKEN wb inbox --watch"
+interval = "30s"
+notify   = "Workbench has {count} new work item(s); run `wb next`."
+```
+
+- `WB_TOKEN` is the normal role token (E's token for a nanopi E). It goes only into the model's environment, as `WB_URL` + `WB_TOKEN`.
+- `WB_WATCH_TOKEN` is the per-run watch token from `POST /runs` (`watch_tokens.E`). It can only call `GET /inbox/summary`; every other endpoint returns 403, so even a misconfigured command cannot ack, consume, say or submit.
+- `wb inbox --watch` prints one line: `{"count":N,"keys":["<id>",...]}` (work items only, chat excluded, keys as strings). It never acks and never prints a token.
+- The sidecar never acks. Acking happens only in the session, after `wb submit`.
+
+## Watch the run in a browser (read-only dashboard)
+
+`POST /runs` also returns an `observer_token`: a per-run, read-only token for a human status page.
+The page is served by the server itself at `GET /ui` and reads the run through JSON endpoints that
+accept only an observer token (or the admin token, which sees every run):
+
+```sh
+# server already running on 8765 (as above)
+open http://127.0.0.1:8765/ui          # then paste the observer_token into the page
+```
+
+- The token is entered in the page and kept in `sessionStorage` (per tab); it is sent as an
+  `Authorization` header and never placed in the URL.
+- The page polls every 4 s and shows: run state, a role card per E/V/runner (pending work/chat,
+  last ack/submit, idle time; `⚠ stalled` when pending work sits longer than 10 min), the event
+  timeline, candidates + evidence per attempt (holdout as pass/run/failed counts), verdicts, chat.
+- Private/holdout content is redacted unless the request asks for it: only when the page's
+  **reveal private** toggle (with warning banner) is on does the page add `?reveal=1`.
+- The observer token is 403 on every POST, on `GET /next` (side effect) and on `/ack`; role tokens
+  (E/V/runner/human) are 403 on the dashboard endpoints. Watch tokens stay 403 there too.
+- `dashboard.html` is a single self-contained page (inline CSS/JS, no CDN). It is served with
+  `Content-Security-Policy: default-src 'none'; ...` and `X-Content-Type-Options: nosniff`.
+
+## Design rules (what the code enforces)
+
+- Every read and write requires a Bearer token; unknown tokens get 401. Role comes from the token, never from the request.
+- Scopes gate actions. `RULES` maps each transition to its legal source states, role, and scope. Without `human_gate`, no token can adopt and `awaiting_decision` is terminal; with it, V (and only V) may relay the human's decision (below).
+- An accepted transition, its event, and the next role's inbox item are written in one SQLite commit. Rejected requests roll back and are not recorded under their idempotency key.
+- Submissions (`/transition`, `/say`) require an idempotency `key`. The same key and body return the original result; the same key with a different body is rejected.
+- `candidate_ready` beyond `max_candidates` is rejected; a `fail` after the last candidate ends in `awaiting_decision`.
+- Acceptance is split: `public` is visible to all readers; `private` (the expected result) is visible only to V, runner, and human. E sees neither the private half nor its event payload.
+- `say` (chat) writes a server-stamped timeline event and, in the same commit, an informational inbox item (`kind: chat`, `info: true`) for every other role of the run, never for the sender. Chat items are ackable but never change state and never count as work.
+- `GET /next` (`wb next`) is the one-call wake: first unacked work item (`id`, `kind`, `key`), its event filtered like the timeline (E never sees the private acceptance), the run view, the caller's allowed `submit` targets with a payload hint, and the texts of pending chat items, which it acks in the same transaction. It never acks a work item; empty inbox returns `{"item": null, ...}`. `inbox`, `show`, `ack` are unchanged.
+- Watch tokens (`watch_tokens` in the `POST /runs` response: one each for E, V, runner; none for human) carry only `read_inbox_summary`. `GET /inbox/summary` (`wb inbox --watch`) accepts them and the role token of the same role. Every other endpoint returns 403 to a watch token.
+- Observer tokens (`observer_token` in the `POST /runs` response; one per run) carry `read_public` + `reveal_private` and are read-only: 403 on every POST, on `GET /next` (it acks chat) and on `/ack`. They power the dashboard endpoints `GET /ui/runs` and `GET /ui/runs/<id>?reveal=1`; private acceptance, holdout names/content and V's private verdict reasons are returned only when `reveal=1` is requested explicitly. Role tokens are refused on those endpoints; the admin token may list/read every run.
+- `GET /inbox/<id>` (`wb show ID`) returns only the caller's own item (else 404, like ack) with its event, filtered like the timeline.
+- The runner maps only the fixed `add` operation to code. Candidate data is never evaluated or executed.
+
+## Real nanopi as E (pull only)
+
+```sh
+python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when awaiting_decision is reached
+```
+
+`nanopi_pull.py` starts the server and scripted V/runner pull clients. Each round it does a read-only **pre-check** (`wb inbox --work` with E's token) and wakes `nanopi -p` only when E has work items (chat alone never wakes it), standing in for a client-side `/loop`. nanopi gets `--skill skill/workbench -S -C --no-hooks --max-turns 15 --token-budget 300000`, a 600 s timeout, `wb` on `PATH`, and only `WB_URL`/`WB_TOKEN` (inherited `NANOPI_*` agent-mode variables and `WB_ADMIN_TOKEN` are scrubbed). Optional `--tools LIST` and `--model NAME` are passed through to nanopi (default: not passed). The skill loop is `wb next` -> work -> `wb submit ... --key item-<id> && wb ack <id>` -> `wb next`. `summary.json` records model calls per wake (tool_call batches + final answer, counted from the transcript). Nothing parses nanopi output or submits for it. At most 4 wakes; each wake's `session.jsonl` and `envelope.json` are kept under the run dir, and `summary.json` records the timeline and transcript facts. `testdata/fake_nanopi` is a model-free stand-in used by the tests.
+
+## Files
+
+- `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
+- `dashboard.html`: self-contained dashboard page served at `GET /ui` (token pasted into the page).
+- `wb`: stdlib CLI client (`WB_URL`, `WB_TOKEN` from env; prints JSON; never prints the token).
+- `worker.py`: scripted V/E/runner pull clients (use only `wb`).
+- `demo.py`: pull-only demo harness.
+- `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
+- `codetask.py`: file maps, caps, sha256, fixture loading, patch validation, `git` helpers.
+- `runner_code.py`: trusted docker runner and pass rule for code runs.
+- `demo_code.py`: code-task demo (fixtures/textstats; bad patch -> holdout fail, good patch -> pass).
+- `fixtures/textstats/`: buggy module (`repo/`), `TASK.md`, `fixture.json`, `acceptance/{public,private}/`, `scripted/patch_{bad,good}.diff`.
+- `demo_durafmt.py`, `fixtures/durafmt/`: second, independent fixture (duration helpers) run through flywheel-v1 (fail -> new plan -> pass); per-fixture plan text lives in `worker.WF`.
+- `nanopi_e.py`: **legacy** earlier `nanopi -p` adapter. Not wired into the demo or worker (it predates tokens and the inbox). Kept unchanged.
+
+## Limitations
+
+- Same-UID process isolation only. Tokens are demo credentials, not production auth; the database file is readable by the same user.
+- No leases: a client may handle an item twice if it crashes between submit and ack (at-least-once). Deferred.
+- No crash recovery for in-flight client processes. Durability is SQLite commits: a test kills the server process and restarts it on the same DB file; inbox, acks and timeline survive.
+- No tenant isolation. Holdout protection is a server-side view filter plus a container boundary for candidate code; agents themselves are not sandboxed (see Code tasks).
+- Loopback only; no HTTPS.
+- The "artifacts" are the payloads of typed transitions (`acceptance_frozen`, `candidate_ready`, `evidence_ready`, `verdict`). There is no separate artifact endpoint.
+
+## One-command resident E/V start (`wb-start.sh`)
+
+```sh
+./wb-start.sh durafmt            # validates fixtures/durafmt, starts E/V run under ../../workbench-runs/durafmt
+<root>/E/run.sh                  # terminal 1 (absolute path, runs from any cwd)
+<root>/V/run.sh                  # terminal 2
+cat <root>/observer.token        # dashboard token (never printed by the script)
+./wb-start.sh stop durafmt       # stops the runner and server of that run; data kept
+```
+
+Env: `WB_HOST` (default 127.0.0.1; for LAN access set it to this machine's LAN address), `WB_RUNS_DIR` (default `workbench-runs` next to the repository), `WB_MODEL_E`, `WB_MODEL_V`. A run root that already has a `pids` file is refused; a stopped old root gets a new timestamped directory. Thin wrapper over `resident_setup.py` (not modified).
