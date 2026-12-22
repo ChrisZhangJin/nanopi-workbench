@@ -26,10 +26,26 @@ def docker_bin():
     return os.environ.get("WB_DOCKER", "docker")
 
 
-def docker_available():
+def settings(runner=None):
+    """Effective settings of one run: the defaults, overridden by the fixture's validated runner settings (which
+    come from the admin-owned fixture.json through the run's snapshot, never from an agent payload)."""
+    cfg = codetask.runner_config(runner)
+    return {"image": cfg.get("image", IMAGE), "python_path": cfg.get("python_path", ["."]),
+            "timeout_s": cfg.get("timeout_s", TIMEOUT_S),
+            "memory": f"{cfg['memory_mb']}m" if "memory_mb" in cfg else LIMITS["memory"],
+            "tmpfs_mb": cfg.get("tmpfs_mb", codetask.RUNNER_LIMITS["tmpfs_mb"][0])}
+
+
+def _available(runner):
+    """docker_available for one run; the image is named only when the fixture selects one."""
+    return docker_available(runner["image"]) if runner and "image" in runner else docker_available()
+
+
+def docker_available(image=None):
     """True only if the daemon answers and the image is already local (never pulls)."""
     try:
-        for args in (["info", "--format", "{{.ServerVersion}}"], ["image", "inspect", "--format", "{{.Id}}", IMAGE]):
+        for args in (["info", "--format", "{{.ServerVersion}}"],
+                     ["image", "inspect", "--format", "{{.Id}}", image or IMAGE]):
             if subprocess.run([docker_bin(), *args], capture_output=True, timeout=20).returncode != 0:
                 return False
         return True
@@ -49,17 +65,19 @@ COLLECT_CODE = (
 )
 
 
-def docker_argv(name, repo_dir, tests_dir, command=None):
+def docker_argv(name, repo_dir, tests_dir, command=None, runner=None):
     """The exact container command for one suite. Network none, read-only rootfs and mounts, nobody user,
     no capabilities, no new privileges, cpu/memory/pids caps, a small noexec tmpfs, never pulls."""
+    cfg = settings(runner)
+    python_path = ":".join("/work/repo" if d == "." else f"/work/repo/{d}" for d in cfg["python_path"])
     return [docker_bin(), "run", "--rm", "--name", name, "--pull", "never",
-            "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+            "--network", "none", "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={cfg['tmpfs_mb']}m",
             "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--cpus", LIMITS["cpus"], "--memory", LIMITS["memory"], "--memory-swap", LIMITS["memory"],
+            "--cpus", LIMITS["cpus"], "--memory", cfg["memory"], "--memory-swap", cfg["memory"],
             "--pids-limit", LIMITS["pids"], "--ulimit", "nofile=256:256",
-            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH=/work/repo", "-e", "HOME=/tmp",
+            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PYTHONPATH={python_path}", "-e", "HOME=/tmp",
             "-v", f"{repo_dir}:/work/repo:ro", "-v", f"{tests_dir}:/work/tests:ro", "-w", "/work/repo",
-            IMAGE, *(command or DISCOVER_CMD)]
+            cfg["image"], *(command or DISCOVER_CMD)]
 
 
 _RAN = re.compile(r"^Ran (\d+) tests? in ", re.M)
@@ -98,11 +116,11 @@ def run_container(argv, name, timeout):
     return (out or b"")[:OUTPUT_CAP], proc.returncode, timed_out, round(time.monotonic() - start, 3)
 
 
-def collect_suite(repo_dir, tests_dir, timeout=TIMEOUT_S):
+def collect_suite(repo_dir, tests_dir, timeout=TIMEOUT_S, runner=None):
     """Dry discovery of one suite in the runner's container settings: {collected, import_errors}."""
     name = f"wb-collect-{uuid.uuid4().hex[:12]}"
     out, code, timed_out, _ = run_container(
-        docker_argv(name, repo_dir, tests_dir, command=["python", "-c", COLLECT_CODE]), name, timeout)
+        docker_argv(name, repo_dir, tests_dir, command=["python", "-c", COLLECT_CODE], runner=runner), name, timeout)
     if timed_out:
         raise codetask.PatchError("acceptance discovery timed out")
     text = out.decode("utf-8", "replace")
@@ -112,14 +130,15 @@ def collect_suite(repo_dir, tests_dir, timeout=TIMEOUT_S):
     return json.loads(m.group(1))
 
 
-def discover(base_files, public_files, private_files, available=None, budget=None):
+def discover(base_files, public_files, private_files, available=None, budget=None, exec_paths=(), runner=None):
     """Freeze-time check: each acceptance suite must import cleanly and collect >0 tests. Docker: dry collect-only
     on the BASE repo (no candidate, nothing runs). Without docker: ast-only static check. Returns the record.
     Results are cached per process by the sha256 of the inputs (deterministic), so a repeat freeze is fast."""
     suites = (("public", public_files), ("holdout", private_files))
+    kw = {"runner": runner} if runner else {}
     if available is None:
-        available = docker_available()
-    key = (codetask.files_sha256(base_files), codetask.files_sha256(public_files),
+        available = _available(runner)
+    key = (codetask.snapshot_sha256(base_files, exec_paths), json.dumps(runner or {}, sort_keys=True), codetask.files_sha256(public_files),
            codetask.files_sha256(private_files), bool(available))
     if key in _DISCOVERY_CACHE:
         return dict(_DISCOVERY_CACHE[key])
@@ -132,7 +151,7 @@ def discover(base_files, public_files, private_files, available=None, budget=Non
     try:
         os.chmod(work, 0o755)
         repo_dir = os.path.join(work, "repo")
-        codetask.materialize(base_files, repo_dir)
+        codetask.materialize(base_files, repo_dir, exec_paths=exec_paths)
         out = {"mode": "docker"}
         for name, files in suites:
             left = deadline - time.monotonic()
@@ -141,7 +160,7 @@ def discover(base_files, public_files, private_files, available=None, budget=Non
                                           "retry the freeze with the same key")
             tests_dir = os.path.join(work, f"tests-{name}")
             codetask.materialize(files, tests_dir)
-            res = collect_suite(repo_dir, tests_dir, timeout=left)
+            res = collect_suite(repo_dir, tests_dir, timeout=left, **kw)
             if res["import_errors"]:
                 raise codetask.PatchError(f"acceptance discovery: {name} suite fails to import "
                                           f"({res['import_errors']} import error(s)); nothing was frozen")
@@ -155,10 +174,11 @@ def discover(base_files, public_files, private_files, available=None, budget=Non
         shutil.rmtree(work, ignore_errors=True)
 
 
-def run_suite(repo_dir, tests_dir, timeout=TIMEOUT_S):
+def run_suite(repo_dir, tests_dir, timeout=TIMEOUT_S, runner=None):
     """Run one suite in a container with a host-side timeout (container killed on expiry)."""
     name = f"wb-run-{uuid.uuid4().hex[:12]}"
-    out, exit_code, timed_out, duration = run_container(docker_argv(name, repo_dir, tests_dir), name, timeout)
+    out, exit_code, timed_out, duration = run_container(
+        docker_argv(name, repo_dir, tests_dir, runner=runner), name, timeout)
     text = out.decode("utf-8", "replace")
     counts = parse_unittest(text)
     exit_code = exit_code if not timed_out else 124
@@ -173,21 +193,28 @@ def not_run(reason):
     return {"status": "not_run", "exit_code": None, "run": 0, "failures": 0, "errors": 0, "reason": reason}
 
 
-def isolation():
-    return {"mode": "docker", "image": IMAGE, "network": "none", "read_only_rootfs": True, "user": "65534:65534",
-            "cap_drop": "ALL", "cpus": LIMITS["cpus"], "memory": LIMITS["memory"], "pids_limit": LIMITS["pids"],
-            "timeout_s": TIMEOUT_S, "mounts": {"/work/repo": "ro", "/work/tests": "ro"}}
+def isolation(runner=None, timeout=TIMEOUT_S):
+    cfg = settings(runner)
+    extra = {"tmpfs_mb": cfg["tmpfs_mb"], "python_path": cfg["python_path"]} if runner else {}
+    return {**extra, "mode": "docker", "image": cfg["image"], "network": "none", "read_only_rootfs": True, "user": "65534:65534",
+            "cap_drop": "ALL", "cpus": LIMITS["cpus"], "memory": cfg["memory"], "pids_limit": LIMITS["pids"],
+            "timeout_s": timeout, "mounts": {"/work/repo": "ro", "/work/tests": "ro"}}
 
 
 def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
     """Build the evidence_ready payload for one candidate. run: runner's run view (includes private)."""
     acc = run["acceptance"]
+    runner, exec_paths = repo.get("runner"), repo.get("exec", [])
+    cfg = settings(runner)  # revalidated: an out-of-range value raises instead of running
+    if runner and "timeout_s" in runner:
+        timeout = runner["timeout_s"]
+    kw = {"runner": runner} if runner else {}
     ev = {"candidate_sha256": candidate.get("sha256"), "attempt": candidate.get("attempt"),
-          "base_sha256": repo["sha256"], "runner_version": RUNNER_VERSION, "isolation": isolation(),
+          "base_sha256": repo["sha256"], "runner_version": RUNNER_VERSION, "isolation": isolation(runner, timeout),
           "acceptance_sha256": {"public": acc["public"].get("sha256"), "holdout": acc["private"].get("sha256")}}
     patch = candidate.get("patch")
     try:  # independent re-check: never trust the server's earlier validation alone
-        if codetask.files_sha256(repo["files"]) != repo["sha256"]:
+        if codetask.snapshot_sha256(repo["files"], exec_paths) != repo["sha256"]:
             raise codetask.PatchError("base snapshot sha256 mismatch")
         if codetask.sha256_text(patch or "") != candidate.get("sha256"):
             raise codetask.PatchError("candidate sha256 mismatch")
@@ -196,7 +223,7 @@ def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
         return {**ev, "status": "patch_rejected", "reason": str(e)[:300],
                 "suites": {"public": not_run("patch rejected"), "holdout": not_run("patch rejected")}}
     if available is None:
-        available = docker_available()
+        available = _available(runner)
     if not available:
         return {**ev, "status": "inconclusive", "reason": "docker or image unavailable; candidate not executed",
                 "suites": {"public": not_run("no sandbox"), "holdout": not_run("no sandbox")}}
@@ -204,7 +231,7 @@ def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
     try:
         os.chmod(work, 0o755)
         repo_dir = os.path.join(work, "repo")
-        codetask.materialize(repo["files"], repo_dir)
+        codetask.materialize(repo["files"], repo_dir, exec_paths=exec_paths)
         try:
             codetask.apply_patch(repo_dir, patch)  # git apply --check, then apply (file rewrite only)
         except codetask.PatchError as e:
@@ -214,12 +241,13 @@ def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
             for n in dirnames:
                 os.chmod(os.path.join(dirpath, n), 0o755)
             for n in names:
-                os.chmod(os.path.join(dirpath, n), 0o644)
+                full = os.path.join(dirpath, n)
+                os.chmod(full, 0o755 if os.stat(full).st_mode & 0o100 else 0o644)
         suites = {}
         for name, files in (("public", acc["public"]["files"]), ("holdout", acc["private"]["files"])):
             tests_dir = os.path.join(work, f"tests-{name}")
             codetask.materialize(files, tests_dir)
-            suites[name] = run_suite(repo_dir, tests_dir, timeout)
+            suites[name] = run_suite(repo_dir, tests_dir, timeout, **kw)
         status = "ok" if all(s["status"] != "error" for s in suites.values()) else "inconclusive"
         empty = sorted(n for n, s in suites.items() if not s.get("run"))
         if empty:  # a suite that ran no tests proves nothing, whatever its exit code

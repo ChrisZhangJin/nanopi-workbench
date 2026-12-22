@@ -80,15 +80,16 @@ def checkout(dest):
         fail(f"{dest} exists and is not empty")
     tests = {codetask.TESTS_DIR + path: text for path, text in public.items()}
     try:
-        codetask.check_file_map(repo["files"], codetask.REPO_CAP, "repo")
-        if codetask.files_sha256(repo["files"]) != repo["sha256"]:
+        exec_paths = repo.get("exec", [])
+        codetask.check_file_map(repo["files"], codetask.snapshot_cap(repo.get("snapshot_cap")), "repo")
+        if codetask.snapshot_sha256(repo["files"], exec_paths) != repo["sha256"]:
             fail("base snapshot sha256 mismatch")
-        codetask.materialize({**repo["files"], **tests}, dest)
+        codetask.materialize({**repo["files"], **tests}, dest, exec_paths=exec_paths)
         codetask.git(dest, "init", "-q", "-b", "main")
         os.makedirs(os.path.join(dest, ".git", "info"), exist_ok=True)
         with open(os.path.join(dest, ".git", "info", "exclude"), "a") as f:
             f.write("__pycache__/\n*.pyc\n")
-        codetask.git(dest, "add", "-A")
+        codetask.git(dest, "add", "-A", "-f")  # -f: a snapshot's own .gitignore must not hide tracked files
         codetask.git(dest, "commit", "-q", "-m", f"workbench base {repo['sha256'][:12]}")
         commit = codetask.git(dest, "rev-parse", "HEAD").stdout.strip()
     except codetask.PatchError as e:

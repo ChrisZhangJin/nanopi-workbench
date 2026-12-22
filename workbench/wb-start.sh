@@ -7,7 +7,6 @@ SETUP="$SCRIPT_DIR/resident_setup.py"
 FIXTURES="$SCRIPT_DIR/fixtures"
 RUNS_DIR="${WB_RUNS_DIR:-$SCRIPT_DIR/../../workbench-runs}"
 HOST="${WB_HOST:-127.0.0.1}"
-IMAGE="python:3.11-slim"
 NAME_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
 
 # 安全: 不让外部的 webhook / 管理员 token 进入运行环境
@@ -68,29 +67,38 @@ do_start() {
 
   # 固件校验: 缺失项逐项说明
   local fx="$FIXTURES/$name"
-  [[ -d "$fx" ]] || die "固件不存在: $fx（请创建 fixtures/$name/，含 TASK.md、fixture.json、repo/）"
+  [[ -d "$fx" ]] || die "固件不存在: $fx（请创建 fixtures/$name/，含 TASK.md、fixture.json、repo/ 或 git source）"
   local missing=()
   [[ -f "$fx/TASK.md" ]] || missing+=("TASK.md")
   [[ -f "$fx/fixture.json" ]] || missing+=("fixture.json")
-  [[ -d "$fx/repo" ]] || missing+=("repo/")
+  [[ -d "$fx/repo" ]] || grep -qs '"source"' "$fx/fixture.json" || missing+=("repo/")
   if (( ${#missing[@]} > 0 )); then
     die "固件 $name 缺少: ${missing[*]}"
   fi
-  local verr=""
-  if ! verr="$(cd "$SCRIPT_DIR" && python3 -B -c '
-import sys, codetask
+  # 成功时输出该固件要用的 runner 镜像；占位 TASK.md 一律拒绝启动
+  local info=""
+  if ! info="$(cd "$SCRIPT_DIR" && python3 -B -c '
+import sys, codetask, runner_code
 try:
-    codetask.load_fixture(sys.argv[1])
+    spec = codetask.load_fixture(sys.argv[1])
 except Exception as e:
     print(e)
-    sys.exit(1)' "$name" 2>&1)"; then
-    die "固件校验失败 ($name): $verr"
+    sys.exit(1)
+if codetask.PLACEHOLDER_MARK in spec["task"]:
+    print("TASK.md 仍是占位内容：写入真实需求并删除含 " + codetask.PLACEHOLDER_MARK + " 的行后再启动")
+    sys.exit(1)
+skipped = spec.get("skipped")
+if skipped:
+    print("注意: 快照跳过了非文本文件: " + ", ".join(s["path"] for s in skipped[:10]), file=sys.stderr)
+print(runner_code.settings(spec.get("runner"))["image"])' "$name")"; then
+    die "固件校验失败 ($name): $info"
   fi
+  local image="$info"
 
   # docker 与本地镜像（不会拉取）
   if ! (cd "$SCRIPT_DIR" && python3 -B -c 'import sys, runner_code
-sys.exit(0 if runner_code.docker_available() else 1)' >/dev/null 2>&1); then
-    die "docker 不可用，或镜像 $IMAGE 不在本地（脚本不会拉取镜像；请先 docker info / docker image inspect $IMAGE）"
+sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/null 2>&1); then
+    die "docker 不可用，或镜像 $image 不在本地（脚本不会拉取或构建镜像；请先 docker info / docker image inspect $image；git 镜像构建方法见 runner_image/Dockerfile）"
   fi
 
   mkdir -p "$RUNS_DIR"

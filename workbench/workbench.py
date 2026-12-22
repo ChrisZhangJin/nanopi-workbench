@@ -299,7 +299,8 @@ class Ledger:
             spec = json.loads(r["spec"])
             out["code"] = {"fixture": spec["fixture"], "base_sha256": spec["sha256"], "files": sorted(spec["files"]),
                            "allowed_paths": spec["allowed_paths"], "test_cmd": spec["test_cmd"],
-                           "patch_cap": codetask.PATCH_CAP}
+                           "patch_cap": codetask.PATCH_CAP,
+                           **{k: spec[k] for k in ("commit", "skipped", "runner") if k in spec}}
         if r["workflow"] is not None:
             out["workflow"] = json.loads(r["workflow"])
         if r["human_gate"] is not None:
@@ -350,7 +351,8 @@ class Ledger:
                         self.db.execute("INSERT INTO tokens(token,run_id,role,kind) VALUES(?,?,?,?)",
                                         (tok, run, role, kind))
                 event = {"task": task} if spec is None else {"task": task, "kind": "code", "fixture": fixture,
-                                                             "base_sha256": spec["sha256"]}
+                                                             "base_sha256": spec["sha256"],
+                                                             **({"commit": spec["commit"]} if "commit" in spec else {})}
                 seq = self._event(run, "task_submitted", "human", event)
                 self._route(run, "task_submitted", seq)
                 self.db.commit()
@@ -384,7 +386,8 @@ class Ledger:
                 raise WBError(400, "not a code run")
             spec = json.loads(r["spec"])
             return {"run_id": run, "fixture": spec["fixture"], "sha256": spec["sha256"], "files": spec["files"],
-                    "allowed_paths": spec["allowed_paths"], "test_cmd": spec["test_cmd"]}
+                    "allowed_paths": spec["allowed_paths"], "test_cmd": spec["test_cmd"],
+                    **{k: spec[k] for k in ("commit", "exec", "snapshot_cap", "runner") if k in spec}}
 
     def timeline(self, token):
         with self.lock:
@@ -743,7 +746,8 @@ class Ledger:
         try:
             pub, priv = codetask.normalize_acceptance(payload)
             spec = json.loads(r["spec"])
-            return runner_code.discover(spec["files"], pub["files"], priv["files"])
+            return runner_code.discover(spec["files"], pub["files"], priv["files"],
+                                        exec_paths=spec.get("exec", ()), runner=spec.get("runner"))
         except PatchError as e:
             raise WBError(400, str(e))
 
@@ -768,7 +772,8 @@ class Ledger:
                 pub, priv = codetask.normalize_acceptance(payload)
                 # freeze-time discovery on the BASE repo: every suite must import and collect >0 tests
                 disc = precomputed if precomputed is not None else runner_code.discover(
-                    spec["files"], pub["files"], priv["files"])
+                    spec["files"], pub["files"], priv["files"],
+                    exec_paths=spec.get("exec", ()), runner=spec.get("runner"))
                 pub["discovery"] = disc["mode"]  # "docker" (dry collect in the runner's container) or "static" (ast)
                 pub["collected"] = disc["public"]
                 # holdout: summary only, no names; its collected count is visible to E as well
@@ -793,7 +798,7 @@ class Ledger:
                 paths = codetask.validate_patch(patch, spec["allowed_paths"])
                 if payload.get("sha256") != codetask.sha256_text(patch):
                     raise WBError(400, "sha256 does not match the patch")
-                codetask.check_patch_applies(spec["files"], patch)  # git apply --check only; nothing runs
+                codetask.check_patch_applies(spec["files"], patch, spec.get("exec", ()))  # git apply --check only; nothing runs
                 extra = set(payload) - {"attempt", "patch", "sha256", "base_sha256", "note", "plan"}
                 if extra:
                     raise WBError(400, f"unexpected candidate fields {sorted(extra)}")

@@ -8,13 +8,19 @@ import ast, hashlib, json, os, re, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
-REPO_CAP = 256 * 1024          # base snapshot, total bytes
+REPO_CAP = 256 * 1024          # base snapshot, total bytes (default; a fixture may raise it)
+REPO_CAP_MAX = 8 * 1024 * 1024  # hard maximum for a fixture's limits.snapshot_bytes
+SOURCE_RAW_MAX = 64 * 1024 * 1024  # git source: all blobs together, skipped binaries included
+# runner settings a fixture (admin-owned) may raise: name -> (default, hard maximum)
+RUNNER_LIMITS = {"timeout_s": (60, 600), "memory_mb": (256, 2048), "tmpfs_mb": (16, 512)}
+RUNNER_IMAGES = ("python:3.11-slim", "wb-runner-git:local")  # images a fixture may select
 ACCEPTANCE_CAP = 256 * 1024    # public + private test files, total bytes
 PATCH_CAP = 128 * 1024         # one candidate diff
 MAX_FILES = 200
 TESTS_DIR = "tests/"           # where `wb checkout` puts public tests; patches may never touch it
 ACCEPTANCE_KEY = re.compile(r"^test_[A-Za-z0-9_]+\.py$")  # acceptance keys: bare file names only
 FIXTURE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PLACEHOLDER_MARK = "WB-TASK-PLACEHOLDER"  # a TASK.md carrying this is not a real task; wb-start.sh refuses it
 GIT_ID = ["-c", "user.name=workbench", "-c", "user.email=workbench@localhost", "-c", "commit.gpgsign=false"]
 
 
@@ -28,6 +34,52 @@ def sha256_text(text):
 
 def files_sha256(files):
     return sha256_text(json.dumps(files, sort_keys=True, separators=(",", ":")))
+
+
+def snapshot_sha256(files, exec_paths=()):
+    """Base snapshot hash. Without executable files it equals files_sha256, so older snapshots keep their hash."""
+    if not exec_paths:
+        return files_sha256(files)
+    return sha256_text(json.dumps({"exec": sorted(exec_paths), "files": files}, sort_keys=True,
+                                  separators=(",", ":")))
+
+
+def _bounded_int(value, low, high, what):
+    if type(value) is not int or not low <= value <= high:
+        raise PatchError(f"{what} must be an integer in {low}..{high}, got {value!r}")
+    return value
+
+
+def snapshot_cap(value=None):
+    return REPO_CAP if value is None else _bounded_int(value, REPO_CAP, REPO_CAP_MAX, "snapshot_bytes")
+
+
+def runner_config(raw):
+    """Validate per-fixture runner settings {image, python_path, timeout_s, memory_mb, tmpfs_mb}; all optional.
+    Used when a fixture is loaded and again by the runner."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise PatchError("runner settings must be an object")
+    out = {}
+    for key, value in raw.items():
+        if key == "image":
+            if value not in RUNNER_IMAGES:
+                raise PatchError(f"image {value!r} is not allowed; use one of {list(RUNNER_IMAGES)}")
+        elif key == "python_path":
+            if not isinstance(value, list) or not value:
+                raise PatchError("python_path must be a non-empty list of snapshot directories")
+            for d in value:
+                if d != ".":
+                    check_rel_path(d)
+                    if ":" in d:
+                        raise PatchError(f"python_path entry {d!r} contains ':'")
+        elif key in RUNNER_LIMITS:
+            _bounded_int(value, *RUNNER_LIMITS[key], key)
+        else:
+            raise PatchError(f"unknown runner setting {key!r}")
+        out[key] = value
+    return out
 
 
 def check_rel_path(path):
@@ -75,21 +127,118 @@ def read_tree(root, cap):
     return files
 
 
+def _source_git(repo, *args, stdin=None):
+    """Read-only git plumbing (rev-parse, ls-tree, cat-file) on a source repo; returns stdout bytes."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
+               GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1")
+    try:  # safe.directory: the repo may belong to another uid; it is named by the admin-owned fixture
+        proc = subprocess.run(["git", "-c", f"safe.directory={repo}", "-C", repo, *args], input=stdin,
+                              capture_output=True, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise PatchError(f"git source {repo}: {e}")
+    if proc.returncode != 0:
+        raise PatchError(f"git source {repo}: git {args[0]} failed: "
+                         f"{proc.stderr.decode('utf-8', 'replace').strip()[:300]}")
+    return proc.stdout
+
+
+def read_git_source(repo, ref, cap):
+    """Tracked text files of `ref` in a local repo. Returns (commit, files, exec_paths, skipped); binaries,
+    symlinks and submodules are skipped and listed. The working tree is never read."""
+    if not os.path.isdir(repo):
+        raise PatchError(f"git source {repo} is not a directory")
+    if not isinstance(ref, str) or not ref or ref.startswith("-"):
+        raise PatchError(f"bad git ref {ref!r}")
+    commit = _source_git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    blobs, skipped, raw = [], [], 0
+    for rec in _source_git(repo, "ls-tree", "-r", "-z", "-l", "--full-tree", commit).split(b"\0"):
+        if not rec:
+            continue
+        meta, _, name = rec.partition(b"\t")
+        mode, kind, oid, size = meta.decode().split()
+        try:
+            path = name.decode("utf-8")
+        except UnicodeDecodeError:
+            raise PatchError(f"git source: file name {name!r} is not utf-8")
+        if kind != "blob" or mode == "120000":
+            skipped.append({"path": path, "reason": "submodule" if kind != "blob" else "symlink"})
+            continue
+        check_rel_path(path)
+        if (path + "/").startswith(TESTS_DIR):
+            raise PatchError(f"git source: {path} collides with {TESTS_DIR}, where acceptance tests go")
+        raw += int(size)
+        blobs.append((path, mode, oid))
+    if raw > SOURCE_RAW_MAX:
+        raise PatchError(f"git source: {raw} bytes of blobs exceeds {SOURCE_RAW_MAX}")
+    out = _source_git(repo, "cat-file", "--batch", stdin="".join(o + "\n" for _, _, o in blobs).encode())
+    files, exec_paths, pos = {}, [], 0
+    for path, mode, oid in blobs:
+        end = out.index(b"\n", pos)
+        size = int(out[pos:end].split()[2])
+        data, pos = out[end + 1:end + 1 + size], end + 2 + size
+        try:
+            text = None if b"\0" in data else data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is None:
+            skipped.append({"path": path, "reason": "binary"})
+            continue
+        files[path] = text
+        if mode == "100755":
+            exec_paths.append(path)
+    check_file_map(files, cap, f"git source {repo}")
+    return commit, files, sorted(exec_paths), skipped
+
+
 def load_fixture(name):
     """Base snapshot + task text + allowed dirs of fixtures/<name> (server side, admin-created runs)."""
     if not isinstance(name, str) or not FIXTURE_NAME.match(name):
         raise PatchError("bad fixture name")
     root = os.path.join(FIXTURES, name)
-    if not os.path.isdir(os.path.join(root, "repo")):
+    repo_dir = os.path.join(root, "repo")
+    meta = {}
+    if os.path.isfile(os.path.join(root, "fixture.json")):
+        with open(os.path.join(root, "fixture.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        if not isinstance(meta, dict):
+            raise PatchError("fixture.json must be an object")
+    source = meta.get("source")
+    if source is None and not os.path.isdir(repo_dir):
         raise PatchError(f"unknown fixture {name}")
     with open(os.path.join(root, "TASK.md"), encoding="utf-8") as f:
         task = f.read()
-    with open(os.path.join(root, "fixture.json"), encoding="utf-8") as f:
-        meta = json.load(f)
-    files = read_tree(os.path.join(root, "repo"), REPO_CAP)
+    limits = meta.get("limits", {})
+    if not isinstance(limits, dict):
+        raise PatchError("limits must be an object")
+    limits = dict(limits)
+    cap_raw = limits.pop("snapshot_bytes", None)
+    cap = snapshot_cap(cap_raw)
+    unknown = sorted(set(limits) - set(RUNNER_LIMITS))
+    if unknown:
+        raise PatchError(f"unknown limits {unknown}")
+    for key in ("image", "python_path"):
+        if key in meta:
+            limits[key] = meta[key]
+    runner = runner_config(limits)
+    extra = {}
+    if source is None:
+        files, exec_paths = read_tree(repo_dir, cap), []
+    else:
+        if os.path.isdir(repo_dir):
+            raise PatchError("fixture declares both a git source and repo/")
+        if not isinstance(source, dict) or not isinstance(source.get("git"), str) or set(source) - {"git", "ref"}:
+            raise PatchError('source must be {"git": "<local repo path>", "ref": "<optional ref>"}')
+        path = os.path.realpath(os.path.join(root, source["git"]))
+        commit, files, exec_paths, skipped = read_git_source(path, source.get("ref", "HEAD"), cap)
+        extra = {"commit": commit, "exec": exec_paths, "skipped": skipped}
+    if cap_raw is not None:
+        extra["snapshot_cap"] = cap
+    if runner:
+        extra["runner"] = runner
     allowed = [check_rel_path(p.rstrip("/")) + "/" for p in meta["allowed_paths"]]
-    return {"fixture": name, "task": task, "files": files, "sha256": files_sha256(files),
-            "allowed_paths": allowed, "test_cmd": meta.get("test_cmd", "")}
+    return {"fixture": name, "task": task, "files": files, "sha256": snapshot_sha256(files, exec_paths),
+            "allowed_paths": allowed, "test_cmd": meta.get("test_cmd", ""), **extra}
 
 
 def fixture_acceptance(name):
@@ -213,7 +362,7 @@ def validate_patch(patch, allowed_paths):
     return sorted(paths)
 
 
-def materialize(files, root, mode_dir=0o755, mode_file=0o644):
+def materialize(files, root, mode_dir=0o755, mode_file=0o644, exec_paths=()):
     """Write a validated file map under root (dirs/files world-readable so the container's nobody can read)."""
     os.makedirs(root, exist_ok=True)
     os.chmod(root, mode_dir)
@@ -223,15 +372,18 @@ def materialize(files, root, mode_dir=0o755, mode_file=0o644):
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, "w", encoding="utf-8") as f:
             f.write(text)
-        os.chmod(full, mode_file)
+        os.chmod(full, mode_file | 0o111 if path in exec_paths else mode_file)
     for dirpath, dirnames, _ in os.walk(root):
         for d in dirnames:
             os.chmod(os.path.join(dirpath, d), mode_dir)
 
 
 def git(cwd, *args, stdin=None, check=True):
-    proc = subprocess.run(["git", *GIT_ID, *args], cwd=cwd, input=stdin, capture_output=True, text=True,
-                          env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}, timeout=60)
+    # bytes in and out: text mode would turn CRLF in a diff into LF and the patch would no longer apply
+    proc = subprocess.run(["git", *GIT_ID, *args], cwd=cwd, input=None if stdin is None else stdin.encode(),
+                          capture_output=True, timeout=60,
+                          env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"})
+    proc.stdout, proc.stderr = proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8", "replace")
     if check and proc.returncode != 0:
         raise PatchError(f"git {args[0]} failed: {proc.stderr.strip()[:500]}")
     return proc
@@ -244,8 +396,8 @@ def apply_patch(repo_dir, patch, check_only=False):
         git(repo_dir, "apply", "--whitespace=nowarn", "-", stdin=patch)
 
 
-def check_patch_applies(base_files, patch):
+def check_patch_applies(base_files, patch, exec_paths=()):
     with tempfile.TemporaryDirectory(prefix="wb-check-") as d:
-        materialize(base_files, d)
+        materialize(base_files, d, exec_paths=exec_paths)
         git(d, "init", "-q")
         apply_patch(d, patch, check_only=True)

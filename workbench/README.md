@@ -65,6 +65,23 @@ Flow (same `RULES` and inbox routing as the toy run):
 
 What E sees (timeline, `/next`, `wb show ID`): `evidence_ready` = `{status, reason?, candidate_sha256, attempt, isolation, suites:{public:{...full public fields...}, holdout:{passed, run, failed}}}`. On `verdict_fail` E gets the public-safe feedback `for_e` = `{evidence_seq, status, reason, candidate_sha256, attempt, suites:{public:{exit_code, run, failures, errors, output_tail}, holdout:{passed, run, failed}}}`; V's free-text `reasons` and any holdout name, output or hash are never forwarded. V, runner and human see everything.
 
+### Git-source fixtures and per-fixture limits
+
+Instead of `repo/`, `fixture.json` may name a local git repo as the base:
+
+```json
+{"source": {"git": "/path/to/repo", "ref": "HEAD"}, "allowed_paths": ["workbench/"],
+ "limits": {"snapshot_bytes": 2097152, "timeout_s": 300, "memory_mb": 512, "tmpfs_mb": 64},
+ "image": "wb-runner-git:local", "python_path": ["workbench"], "test_cmd": "..."}
+```
+
+- The snapshot is the tracked text files of `ref` (default `HEAD`) at run creation; uncommitted changes are not included. Binaries (NUL byte or not UTF-8), symlinks and submodules are skipped and listed in `run.code.skipped`; the commit hash is `run.code.commit`. Executable bits survive `wb checkout`, patch apply and the runner. The source repo is only read (`rev-parse`, `ls-tree`, `cat-file`). A tracked top-level `tests/` is refused (acceptance tests go there). The 200-file limit still applies, as does 128 KiB per patch and 256 KiB for acceptance files.
+- Limits (default / hard maximum): `snapshot_bytes` 256 KiB / 8 MiB, `timeout_s` 60 / 600 (per suite), `memory_mb` 256 / 2048, `tmpfs_mb` 16 / 512. tmpfs pages count against the memory limit. Freeze-time discovery keeps its 45 s total budget. They come only from the admin-owned `fixture.json`, are fixed in the run at creation and are never read from agent payloads.
+- `image` is one of `python:3.11-slim` (default) and `wb-runner-git:local`. `python_path` lists snapshot directories for `PYTHONPATH` in the container (default `["."]`).
+- Build the git image once on the host (nothing pulls or builds it automatically): `docker build -t wb-runner-git:local runner_image`; where `deb.debian.org` is slow add `--build-arg DEBIAN_MIRROR=http://mirrors.aliyun.com` (apt signatures are still checked).
+- `/tmp` stays `noexec` for every fixture: tests can create git repos there and run `git` or `python script.py`, but cannot execute a file placed in `/tmp` directly (this includes git hooks there). Tests that need docker cannot run in the sandbox.
+- `fixtures/nanopi-workbench/` uses this; its `TASK.md` is a placeholder, and `wb-start.sh` refuses to start while it contains `WB-TASK-PLACEHOLDER`.
+
 ### Runner isolation
 
 `docker run --rm --pull never --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --cpus 1 --memory 256m --memory-swap 256m --pids-limit 64 --ulimit nofile=256:256 -v <repo>:/work/repo:ro -v <tests>:/work/tests:ro python:3.11-slim python -m unittest discover -s /work/tests -t /work/tests`, one container per suite, 60 s host-side timeout (`docker kill`, exit 124). Public and holdout tests are separate temp dirs; the evidence store is never mounted. If the daemon or the local image is unavailable the runner posts `status: inconclusive` and runs nothing; candidate code never runs on the host (patching is `git apply`, a file rewrite).
@@ -161,6 +178,7 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 ## One-command resident E/V start (`wb-start.sh`)
 
 ```sh
+./wb-start.sh nanopi-workbench   # refused until its placeholder TASK.md is replaced
 ./wb-start.sh durafmt            # validates fixtures/durafmt, starts E/V run under ../../workbench-runs/durafmt
 <root>/E/run.sh                  # terminal 1 (absolute path, runs from any cwd)
 <root>/V/run.sh                  # terminal 2

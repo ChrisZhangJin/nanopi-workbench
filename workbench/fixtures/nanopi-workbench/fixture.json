@@ -1,0 +1,6 @@
+{"source": {"git": "/home/chris/workspace/nanopi-workbench-dev", "ref": "HEAD"},
+ "allowed_paths": ["workbench/"],
+ "limits": {"snapshot_bytes": 2097152, "timeout_s": 300, "memory_mb": 512, "tmpfs_mb": 64},
+ "image": "wb-runner-git:local",
+ "python_path": ["workbench"],
+ "test_cmd": "PYTHONPATH=workbench python3 -m unittest discover -s tests -t tests"}
