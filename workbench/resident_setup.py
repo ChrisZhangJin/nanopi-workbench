@@ -15,17 +15,20 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
   - ROOT/observer.token (mode 600): the dashboard observer token
   - ROOT/E/.nanopi/config.toml, ROOT/V/.nanopi/config.toml: one [[watch]] each (wb inbox --watch)
   - starts the scripted runner loop (worker.py runner) in the background
-  - ROOT/pids (JSON) records the started processes for --stop
+  - ROOT/pids (JSON) records the server URL and the started processes for --stop
   - prints the two TUI launch commands, the trust step, the dashboard URL and the observer token location.
   Token values are never printed.
 Stop:   python3 -B resident_setup.py --stop ROOT
+        Run it where setup was run. If the processes cannot be verified as stopped, ROOT/pids is kept and the
+        exit status is non-zero.
 Internal: --runner-loop ROOT (background runner loop, started by setup).
 
 Watch contract (nanopi 0.19.3): name [a-z0-9_-]{1,32} not "all"; interval 5s..1h (default 30s); timeout <= 60s;
 notify is required and may only use {count}, {new}, {name}; the command runs with `sh -c` in the session cwd.
 Watches in a project's .nanopi/config.toml run only when the project is trusted (`-a` per run, or a saved decision).
 """
-import argparse, ipaddress, json, os, re, secrets, shlex, signal, subprocess, sys, time
+import argparse, ipaddress, json, os, re, secrets, shlex, signal, socket, subprocess, sys, time
+import urllib.parse
 from workbench import WORKFLOWS, call
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,11 +74,51 @@ def proc_cmdline(pid):
 
 
 def alive(pid):
+    """True if the pid is visible here (also when owned by another user); a zombie counts as gone."""
     try:
         os.kill(pid, 0)
+    except PermissionError:
         return True
     except OSError:
         return False
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            return f.read().rsplit(b")", 1)[1].split()[0] != b"Z"
+    except (OSError, IndexError):
+        return True
+
+
+def namespace_info():
+    """Boot id and network namespace of this process (None where /proc does not tell)."""
+    info = {}
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            info["boot_id"] = f.read().strip()
+    except OSError:
+        info["boot_id"] = None
+    try:
+        info["netns"] = os.readlink("/proc/self/ns/net")
+    except OSError:
+        info["netns"] = None
+    return info
+
+
+def server_up(pids):
+    """True: the recorded address accepts connections. False: it is shown to be down (refused). None: unknown."""
+    try:
+        url = urllib.parse.urlsplit(pids["url"])
+        host, port = url.hostname, url.port or (443 if url.scheme == "https" else 80)
+        if not host:
+            return None
+        with socket.create_connection((host, port), timeout=3):
+            return True
+    except ConnectionRefusedError:
+        # a loopback refusal seen from another network namespace of the same boot proves nothing
+        here = namespace_info()
+        other_ns = (pids.get("netns") and pids["netns"] != here["netns"] and pids.get("boot_id") == here["boot_id"])
+        return None if other_ns and is_loopback(host) else False
+    except (KeyError, TypeError, AttributeError, ValueError, OSError):
+        return None
 
 
 def scrubbed_env(extra):
@@ -183,7 +226,7 @@ def setup(args):
                                   stderr=subprocess.STDOUT, env=runner_env, start_new_session=True)
         with open(os.path.join(root, "pids"), "w") as f:
             json.dump({"url": base, "run": run_id, "server": server_pid, "runner": runner.pid,
-                       "started_by_setup": server_pid is not None}, f, indent=2)
+                       "started_by_setup": server_pid is not None, **namespace_info()}, f, indent=2)
     except Exception:
         for p in (runner, server):
             if p is not None and p.poll() is None:
@@ -225,11 +268,16 @@ def stop(root):
     with open(path) as f:
         pids = json.load(f)
     targets = [("runner", pids.get("runner"), "--runner-loop"), ("server", pids.get("server"), SERVER)]
+    state = {}  # name -> "stopped" | "foreign" (alive, not ours) | "missing" (not visible here)
     for name, pid, marker in targets:
-        if not pid or not alive(pid):
+        if not pid:
+            continue
+        if not alive(pid):
+            state[name] = "missing"
             continue
         cmd = proc_cmdline(pid) or ""
         if marker not in cmd:
+            state[name] = "foreign"
             print(f"skip {name} pid {pid}: not our process")
             continue
         os.kill(pid, signal.SIGTERM)
@@ -239,9 +287,37 @@ def stop(root):
             time.sleep(0.1)
         if alive(pid):
             os.kill(pid, signal.SIGKILL)
+        state[name] = "stopped"
         print(f"stopped {name} pid {pid}")
+
+    own_server = bool(pids.get("server"))  # false with --url: that server is not ours and may stay up
+    up = server_up(pids) if own_server or state.get("runner") != "stopped" else None
+    problems = [f"{name} pid {pids[name]} 存活但不是本次启动的进程（未发送任何信号）"
+                for name, what in state.items() if what == "foreign"]
+    if own_server:
+        if up:
+            problems.append(f"服务地址 {pids.get('url')} 仍可连接")
+        if state.get("server") == "missing" and up is not False:
+            problems.append(f"本环境找不到 server pid {pids['server']}，且无法确认服务已停止")
+        # a stopped server of ours shows the server is down even without a recorded address
+        down = up is False or (up is None and state.get("server") == "stopped")
+    else:
+        down = up is False
+    if state.get("runner") == "missing" and not down:
+        problems.append(f"本环境找不到 runner pid {pids['runner']}，无法确认它已停止")
+    if problems:
+        sys.exit("未能确认已停止，保留 pids 文件: " + path + "\n  - " + "\n  - ".join(problems) +
+                 "\n进程可能是在宿主机或另一个容器中启动的：请在启动它的终端环境中执行 stop。")
+
+    if state.get("runner") == "missing":
+        print(f"警告: 本环境找不到 runner pid {pids['runner']}，无法核实；若它在其他环境中运行，请到该环境结束它。")
     os.remove(path)
-    print("resident setup stopped (run data kept in " + root + ")")
+    if "stopped" not in state.values():
+        print("进程已不存在，已清理 pids 文件（run data kept in " + root + ")")
+    else:
+        print("resident setup stopped (run data kept in " + root + ")")
+    if not own_server:
+        print(f"--url 模式: 外部服务 {pids.get('url')} 不由本脚本启动，未停止。")
     return 0
 
 

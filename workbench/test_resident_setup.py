@@ -1,7 +1,7 @@
 """Smoke test for resident_setup.py: runs setup in a temp dir (never launches nanopi), checks files and modes,
 runs each generated watch command, validates the [[watch]] config against nanopi 0.19.3 rules, and stops cleanly
 with no leftover processes. Stdlib unittest; no model calls."""
-import json, os, re, signal, socket, sqlite3, subprocess, sys, tempfile, time, tomllib, unittest
+import json, os, re, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, tomllib, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETUP = os.path.join(HERE, "resident_setup.py")
@@ -256,6 +256,87 @@ class ResidentSetupWorkflow(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0)
             self.assertIn("unknown workflow", out.stderr)
             self.assertFalse(os.path.exists(os.path.join(root, "pids")))
+
+
+class ResidentStopUnverified(unittest.TestCase):
+    """--stop on hand-written pids files: never claim success while the server may still be running."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+        self.path = os.path.join(self.root, "pids")
+
+    def port(self, listening):
+        """A loopback port that accepts connections, or (bound, not listening) one that refuses them."""
+        s = socket.socket()
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+        if listening:
+            s.listen(8)
+        return s.getsockname()[1]
+
+    def dead_pid(self):
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        return p.pid
+
+    def stop(self, **pids):
+        with open(self.path, "w") as f:
+            json.dump(pids, f)
+        return subprocess.run([sys.executable, "-B", SETUP, "--stop", self.root], capture_output=True, text=True,
+                              timeout=60)
+
+    def assert_kept(self, out):
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertTrue(os.path.exists(self.path))
+        self.assertIn("启动它的终端环境", out.stderr)
+        self.assertNotIn("resident setup stopped", out.stdout)
+
+    def assert_cleaned(self, out):
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_invisible_pids_with_live_port_keeps_file(self):
+        url = f"http://127.0.0.1:{self.port(True)}"
+        self.assert_kept(self.stop(url=url, server=self.dead_pid(), runner=self.dead_pid()))
+
+    def test_dead_pids_with_closed_port_are_cleaned(self):
+        url = f"http://127.0.0.1:{self.port(False)}"
+        out = self.stop(url=url, server=self.dead_pid(), runner=self.dead_pid())
+        self.assert_cleaned(out)
+        self.assertIn("进程已不存在", out.stdout)
+        self.assertIn("警告", out.stdout)
+
+    def test_old_file_without_address_is_kept(self):
+        self.assert_kept(self.stop(server=self.dead_pid(), runner=self.dead_pid()))
+
+    def test_loopback_refusal_from_another_network_namespace_keeps_file(self):
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            boot = f.read().strip()
+        url = f"http://127.0.0.1:{self.port(False)}"
+        self.assert_kept(self.stop(url=url, server=self.dead_pid(), runner=self.dead_pid(),
+                                   boot_id=boot, netns="net:[1]"))
+
+    def test_foreign_pid_is_not_signalled(self):
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        url = f"http://127.0.0.1:{self.port(False)}"
+        self.assert_kept(self.stop(url=url, server=other.pid, runner=None))
+        self.assertIsNone(other.poll())
+
+    def test_url_mode(self):
+        url = f"http://127.0.0.1:{self.port(True)}"
+        pids = {"url": url, "server": None, "started_by_setup": False}
+        self.assert_kept(self.stop(runner=self.dead_pid(), **pids))
+        runner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "--runner-loop"])
+        self.addCleanup(runner.wait)
+        self.addCleanup(runner.kill)
+        threading.Thread(target=runner.wait, daemon=True).start()  # reap, as init does for a real runner
+        out = self.stop(runner=runner.pid, **pids)
+        self.assert_cleaned(out)
+        self.assertIn("未停止", out.stdout)
 
 
 if __name__ == "__main__":
