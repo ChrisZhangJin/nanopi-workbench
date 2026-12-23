@@ -233,16 +233,14 @@ def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
         repo_dir = os.path.join(work, "repo")
         codetask.materialize(repo["files"], repo_dir, exec_paths=exec_paths)
         try:
-            codetask.apply_patch(repo_dir, patch)  # git apply --check, then apply (file rewrite only)
+            # git apply --check, then apply (file rewrite only); sets each file to 0755/0644 from exec list + patch
+            codetask.apply_patch(repo_dir, patch, exec_paths=exec_paths)
         except codetask.PatchError as e:
             return {**ev, "status": "patch_rejected", "reason": str(e)[:300],
                     "suites": {"public": not_run("patch rejected"), "holdout": not_run("patch rejected")}}
-        for dirpath, dirnames, names in os.walk(repo_dir):  # world-readable for uid 65534, read-only mount
+        for dirpath, dirnames, _ in os.walk(repo_dir):  # world-readable for uid 65534, read-only mount
             for n in dirnames:
                 os.chmod(os.path.join(dirpath, n), 0o755)
-            for n in names:
-                full = os.path.join(dirpath, n)
-                os.chmod(full, 0o755 if os.stat(full).st_mode & 0o100 else 0o644)
         suites = {}
         for name, files in (("public", acc["public"]["files"]), ("holdout", acc["private"]["files"])):
             tests_dir = os.path.join(work, f"tests-{name}")

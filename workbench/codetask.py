@@ -21,7 +21,9 @@ TESTS_DIR = "tests/"           # where `wb checkout` puts public tests; patches 
 ACCEPTANCE_KEY = re.compile(r"^test_[A-Za-z0-9_]+\.py$")  # acceptance keys: bare file names only
 FIXTURE_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 PLACEHOLDER_MARK = "WB-TASK-PLACEHOLDER"  # a TASK.md carrying this is not a real task; wb-start.sh refuses it
-GIT_ID = ["-c", "user.name=workbench", "-c", "user.email=workbench@localhost", "-c", "commit.gpgsign=false"]
+GIT_ID = ["-c", "user.name=workbench", "-c", "user.email=workbench@localhost", "-c", "commit.gpgsign=false",
+          # these two default to files under ~/.config/git even without a user config
+          "-c", f"core.attributesFile={os.devnull}", "-c", f"core.excludesFile={os.devnull}"]
 
 
 class PatchError(ValueError):
@@ -378,22 +380,106 @@ def materialize(files, root, mode_dir=0o755, mode_file=0o644, exec_paths=()):
             os.chmod(os.path.join(dirpath, d), mode_dir)
 
 
+def git_env():
+    """Environment for git on candidate trees: no inherited GIT_* variable and no system or user config, so host
+    settings cannot change the result. (git 2.43 with a global core.fileMode=false makes `git apply` write 100755
+    files as 0644.) A checkout's own .git/config still applies: `git init` records there what its filesystem supports."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    return env
+
+
 def git(cwd, *args, stdin=None, check=True):
+    # ceiling: a temp dir inside some other repo must not be taken for a part of it (git apply would skip every file)
+    env = {**git_env(), "GIT_CEILING_DIRECTORIES": os.path.dirname(os.path.realpath(cwd))}
     # bytes in and out: text mode would turn CRLF in a diff into LF and the patch would no longer apply
     proc = subprocess.run(["git", *GIT_ID, *args], cwd=cwd, input=None if stdin is None else stdin.encode(),
-                          capture_output=True, timeout=60,
-                          env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"})
+                          capture_output=True, timeout=60, env=env)
     proc.stdout, proc.stderr = proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8", "replace")
     if check and proc.returncode != 0:
         raise PatchError(f"git {args[0]} failed: {proc.stderr.strip()[:500]}")
     return proc
 
 
-def apply_patch(repo_dir, patch, check_only=False):
-    """`git apply --check` then (unless check_only) `git apply` inside repo_dir (a git repo or plain dir)."""
+_EXT_HDR = re.compile(r"^(old mode|new mode|new file mode|deleted file mode|rename from|rename to|copy from|copy to) (.+)$")
+_OTHER_HDR = ("index ", "similarity index ", "dissimilarity index ", "--- ", "+++ ")
+
+
+def patched_exec_paths(exec_paths, patch):
+    """Executable paths after `patch`, from the base list and the patch headers alone. As in git, a rename or copy
+    takes the base mode of its source unless it states a new one, and the mode on an `index` line changes nothing."""
+    base, sections, cur = set(exec_paths), [], None
+    for line in patch.splitlines():
+        m = _DIFF_HDR.match(line)
+        if m:
+            cur = {"old": m.group(1), "new": m.group(2)}
+            sections.append(cur)
+        elif cur is not None:
+            h = _EXT_HDR.match(line)
+            if h:
+                cur[h.group(1)] = h.group(2)
+            elif not line.startswith(_OTHER_HDR):
+                cur = None  # first hunk or unknown line: the header is over
+    removed, result = set(), {}
+    for s in sections:
+        if "deleted file mode" in s:
+            removed.add(s["old"])
+            result.pop(s["old"], None)
+            continue
+        moved = "rename from" in s or "copy from" in s
+        src = s.get("rename from") or s.get("copy from") or s["old"]
+        dst = s.get("rename to") or s.get("copy to") or s["new"]
+        if "rename from" in s:
+            removed.add(src)
+        mode = s.get("new file mode") or s.get("new mode")
+        if mode is not None:
+            result[dst] = bool(int(mode, 8) & 0o100)
+        elif moved:
+            result[dst] = src in base
+        else:
+            result[dst] = result.get(src, src in base)
+    return sorted(((base - removed) - set(result)) | {p for p, x in result.items() if x})
+
+
+def _tree_files(root):
+    for dirpath, dirnames, names in os.walk(root):
+        if dirpath == root and ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in names:
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                yield os.path.relpath(full, root).replace(os.sep, "/"), full
+
+
+def set_exec_modes(root, exec_paths):
+    """Give every file under root (except .git) exactly 0755 or 0644, whatever umask or git left there."""
+    wanted = set(exec_paths)
+    for path, full in _tree_files(root):
+        os.chmod(full, 0o755 if path in wanted else 0o644)
+
+
+def sync_index_modes(repo_dir, exec_paths):
+    """Make the index record exactly exec_paths as 100755, also where the filesystem has no usable exec bits."""
+    wanted, fix = set(exec_paths), {"+x": [], "-x": []}
+    for rec in git(repo_dir, "ls-files", "-s", "-z").stdout.split("\0"):
+        if rec:
+            meta, _, path = rec.partition("\t")
+            if (meta.split()[0] == "100755") != (path in wanted):
+                fix["+x" if path in wanted else "-x"].append(path)
+    for flag, paths in fix.items():
+        if paths:
+            git(repo_dir, "update-index", f"--chmod={flag}", "--", *paths)
+
+
+def apply_patch(repo_dir, patch, check_only=False, exec_paths=None):
+    """`git apply --check` then (unless check_only) `git apply` inside repo_dir (a git repo or plain dir). File modes
+    are then set explicitly from the base exec list (default: read from the tree before applying) and the patch."""
     git(repo_dir, "apply", "--check", "--whitespace=nowarn", "-", stdin=patch)
     if not check_only:
+        if exec_paths is None:
+            exec_paths = [p for p, full in _tree_files(repo_dir) if os.stat(full).st_mode & 0o100]
         git(repo_dir, "apply", "--whitespace=nowarn", "-", stdin=patch)
+        set_exec_modes(repo_dir, patched_exec_paths(exec_paths, patch))
 
 
 def check_patch_applies(base_files, patch, exec_paths=()):
@@ -401,3 +487,15 @@ def check_patch_applies(base_files, patch, exec_paths=()):
         materialize(base_files, d, exec_paths=exec_paths)
         git(d, "init", "-q")
         apply_patch(d, patch, check_only=True)
+
+
+def fixture_workflow(name):
+    """The optional "workflow" of fixtures/<name>/fixture.json, or None. The caller checks that it is registered."""
+    if not isinstance(name, str) or not FIXTURE_NAME.match(name):
+        raise PatchError("bad fixture name")
+    path = os.path.join(FIXTURES, name, "fixture.json")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        meta = json.load(f)
+    return meta.get("workflow") if isinstance(meta, dict) else None

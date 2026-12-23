@@ -17,7 +17,9 @@ python3 -B resident_setup.py --root ~/resident-ev --model-e NAME --model-v NAME 
 ```
 
 Options: `--port N` (server port, default ephemeral), `--url URL` (reuse a running server; needs
-`WB_ADMIN_TOKEN` in the environment), `--fixture textstats`, `--max-candidates 3`, `--nanopi-bin PATH`.
+`WB_ADMIN_TOKEN` in the environment), `--fixture textstats`, `--max-candidates 3`, `--nanopi-bin PATH`,
+`--workflow NAME` (`flywheel-v1`, `flywheel-v2`, or `auto`: `WB_WORKFLOW`, then the fixture's `"workflow"`, then
+`flywheel-v1`; `wb-start.sh` uses `auto`'s rule). Without `--workflow` the run is a plain run.
 
 Setup creates:
 

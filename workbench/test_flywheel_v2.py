@@ -308,6 +308,37 @@ class RunTests(unittest.TestCase):
                 for role in ("E", "V", "runner", "human"):
                     self.assertIsNone(self.node(role), role)
 
+    def test_dashboard_projects_v2_like_v1(self):
+        """Same nodes, steps, current node and decisions as v1 at every stage; only the contracts differ."""
+        views = {}
+        for wf in ("flywheel-v1", "flywheel-v2"):
+            made = self.L.create(None, 3, "code", "textstats", workflow=wf, human_gate="v_relay")
+            self.tok, seen = made["tokens"], []
+
+            def snap():
+                d = self.L.dashboard_detail(made["observer_token"], made["run_id"], False)
+                w = d["workflow"]
+                self.assertNotIn("error", w)
+                self.assertEqual((w["id"], w["stale"]), (wf, False))
+                seen.append((d["next_owner"], w["current"], [(n["id"], n["implemented"]) for n in w["nodes"]],
+                             [{k: s["status"] for k, s in a["steps"].items()} for a in w["attempts"]]))
+                return w
+            snap()
+            self.freeze()
+            snap()
+            self.attempt(1, "fail")
+            snap()
+            self.attempt(2, "pass")
+            snap()
+            self.decide("adopt")
+            nodes = {n["id"]: n["contract"] for n in snap()["nodes"]}
+            views[wf] = seen
+        self.assertEqual(views["flywheel-v1"], views["flywheel-v2"])
+        for node in TEMPLATE_IDS:
+            self.assertEqual(nodes[node]["path"], f"contracts/v2/{node}.md")
+            self.assertTrue(nodes[node]["title"] and nodes[node]["produce"] and nodes[node]["done"], node)
+        self.assertIsNone(nodes["X"])
+
     def test_plain_gated_run_has_no_contract(self):
         self.start(workflow=None, gate="v_relay")
         self.assertNotIn("contract", self.L.next(self.tok["V"]))

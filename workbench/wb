@@ -90,6 +90,7 @@ def checkout(dest):
         with open(os.path.join(dest, ".git", "info", "exclude"), "a") as f:
             f.write("__pycache__/\n*.pyc\n")
         codetask.git(dest, "add", "-A", "-f")  # -f: a snapshot's own .gitignore must not hide tracked files
+        codetask.sync_index_modes(dest, exec_paths)  # the diff base has the snapshot's modes, whatever the host does
         codetask.git(dest, "commit", "-q", "-m", f"workbench base {repo['sha256'][:12]}")
         commit = codetask.git(dest, "rev-parse", "HEAD").stdout.strip()
     except codetask.PatchError as e:
@@ -131,7 +132,8 @@ def submit_patch(src, key, attempt, approach=None):
     if approach is not None:
         payload["plan"] = {"approach": approach}
     out = request("POST", "/transition", {"target": "candidate_ready", "payload": payload, "key": key})
-    return {**out, "attempt": attempt, "sha256": payload["sha256"], "paths": paths, "bytes": len(patch.encode())}
+    return {**out, "attempt": attempt, "sha256": payload["sha256"], "paths": paths, "bytes": len(patch.encode()),
+            "mode_changes": sum(line.startswith("new mode ") for line in patch.splitlines())}
 
 
 def main(argv=None):

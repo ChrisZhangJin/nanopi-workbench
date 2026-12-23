@@ -155,6 +155,8 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 
 `"workflow"` on a `code` run is opt-in: `flywheel-v1` (the version used by the demos) or `flywheel-v2` (same nodes and edges, one validated template per step under `workflow/contracts/v2/`). `wb next` returns the template of your current step as `contract`; in a v2 run with `human_gate`, V in `awaiting_decision` also gets H's (human review) template. Without `workflow` the run is a plain run.
 
+`wb-start.sh` (and `resident_setup.py --workflow auto`) picks the workflow in this order: `WB_WORKFLOW`, then `"workflow"` in the fixture's `fixture.json`, then `flywheel-v1`. A name not registered in `workbench.WORKFLOWS` is refused before anything starts. `fixtures/nanopi-workbench` selects `flywheel-v2`.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -163,7 +165,7 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
-- `codetask.py`: file maps, caps, sha256, fixture loading, patch validation, `git` helpers.
+- `codetask.py`: file maps, caps, sha256, fixture loading, patch validation, `git` helpers. Git on candidate trees ignores user and system config; after a patch, file modes are set explicitly from the snapshot's exec list and the patch headers.
 - `runner_code.py`: trusted docker runner and pass rule for code runs.
 - `demo_code.py`: code-task demo (fixtures/textstats; bad patch -> holdout fail, good patch -> pass).
 - `fixtures/textstats/`: buggy module (`repo/`), `TASK.md`, `fixture.json`, `acceptance/{public,private}/`, `scripted/patch_{bad,good}.diff`.

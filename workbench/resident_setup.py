@@ -7,6 +7,7 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
     with human_gate=v_relay: the human answers adopt/reject in V's TUI and V records it (relayed, unverified)
   - --workflow flywheel-v1: the run follows the flywheel workflow (E plan_ready before each candidate, V strategy/
     criteria and a public verdict summary); the workflow name is printed in the summary
+  - --workflow auto: $WB_WORKFLOW, else "workflow" in the fixture's fixture.json, else flywheel-v1 (what wb-start.sh uses)
   - --host HOST: bind address of the started server AND the host used in WB_URL, the runner and the dashboard URL
     (default $WB_HOST, else 127.0.0.1). For LAN access pass the machine's concrete LAN IPv4 or hostname (plain, no scheme/port).
     0.0.0.0 is refused (clients cannot connect to it). A non-loopback host prints a warning: tokens travel in
@@ -29,6 +30,7 @@ Watches in a project's .nanopi/config.toml run only when the project is trusted 
 """
 import argparse, ipaddress, json, os, re, secrets, shlex, signal, socket, subprocess, sys, time
 import urllib.parse
+import codetask
 from workbench import WORKFLOWS, call
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +41,7 @@ SERVER = os.path.join(HERE, "workbench.py")
 RUNNER_INTERVAL = 2
 WATCH_INTERVAL = "30s"
 WATCH_NOTIFY = "Workbench has {count} new work item(s); run `wb next`."
+DEFAULT_WORKFLOW = "flywheel-v1"
 KEEP_OUT = ("WB_ADMIN_TOKEN",)
 SCRUB_NANOPI = ("NANOPI_AGENT_ID", "NANOPI_PARENT_PID", "NANOPI_ROLE", "NANOPI_BRIEF", "WB_ADMIN_TOKEN")
 
@@ -162,6 +165,19 @@ def is_loopback(host):
     return host == "localhost" or host.startswith("127.")
 
 
+def pick_workflow(fixture):
+    """Workflow of a run: $WB_WORKFLOW, else the fixture's "workflow", else the default. Raises ValueError (message in
+    Chinese, shown by wb-start.sh) when the chosen name is not registered in workbench.WORKFLOWS."""
+    name, source = os.environ.get("WB_WORKFLOW"), "环境变量 WB_WORKFLOW"
+    if not name:
+        name, source = codetask.fixture_workflow(fixture), f"fixtures/{fixture}/fixture.json 的 workflow"
+        if name is None:
+            return DEFAULT_WORKFLOW
+    if name not in WORKFLOWS:
+        raise ValueError(f"未知工作流 {name!r}（来自{source}）；可用: {', '.join(WORKFLOWS)}")
+    return name
+
+
 def setup(args):
     root = os.path.abspath(args.root)
     if os.path.exists(os.path.join(root, "pids")):
@@ -174,6 +190,11 @@ def setup(args):
     fixture = os.path.join(HERE, "fixtures", args.fixture)
     if not os.path.isdir(fixture):
         sys.exit(f"unknown fixture: {args.fixture}")
+    if args.workflow == "auto":
+        try:
+            args.workflow = pick_workflow(args.fixture)
+        except ValueError as e:
+            sys.exit(str(e))
     if args.workflow and args.workflow not in WORKFLOWS:
         sys.exit(f"unknown workflow: {args.workflow} (known: {', '.join(WORKFLOWS)})")
     for d in ("env", "E", "V"):
@@ -331,7 +352,8 @@ def main(argv=None):
     ap.add_argument("--url", default=None, help="reuse a running workbench server (needs WB_ADMIN_TOKEN)")
     ap.add_argument("--fixture", default="textstats")
     ap.add_argument("--max-candidates", type=int, default=3)
-    ap.add_argument("--workflow", default=None, help="opt-in workflow for the code run (e.g. flywheel-v1)")
+    ap.add_argument("--workflow", default=None, help="opt-in workflow for the code run: a registered name (e.g. flywheel-v1), or auto "
+                         "($WB_WORKFLOW, else the fixture's \"workflow\", else flywheel-v1); default: plain run")
     ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
     ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
     ap.add_argument("--nanopi-bin", default="nanopi")

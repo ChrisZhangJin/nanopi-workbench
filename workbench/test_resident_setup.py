@@ -2,6 +2,9 @@
 runs each generated watch command, validates the [[watch]] config against nanopi 0.19.3 rules, and stops cleanly
 with no leftover processes. Stdlib unittest; no model calls."""
 import json, os, re, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time, tomllib, unittest
+from unittest import mock
+
+import runner_code
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SETUP = os.path.join(HERE, "resident_setup.py")
@@ -256,6 +259,67 @@ class ResidentSetupWorkflow(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0)
             self.assertIn("unknown workflow", out.stderr)
             self.assertFalse(os.path.exists(os.path.join(root, "pids")))
+
+    def test_auto_picks_env_then_fixture_then_default(self):
+        import resident_setup as rs
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WB_WORKFLOW", None)
+            self.assertEqual(rs.pick_workflow("textstats"), "flywheel-v1")
+            self.assertEqual(rs.pick_workflow("durafmt"), "flywheel-v1")
+            self.assertEqual(rs.pick_workflow("nanopi-workbench"), "flywheel-v2")
+            os.environ["WB_WORKFLOW"] = "flywheel-v1"
+            self.assertEqual(rs.pick_workflow("nanopi-workbench"), "flywheel-v1")
+            os.environ["WB_WORKFLOW"] = "nope"
+            with self.assertRaisesRegex(ValueError, "未知工作流 'nope'.*WB_WORKFLOW.*flywheel-v2"):
+                rs.pick_workflow("textstats")
+            del os.environ["WB_WORKFLOW"]
+            for bad in ("nope", ["flywheel-v2"], ""):
+                with mock.patch.object(rs.codetask, "fixture_workflow", return_value=bad), \
+                        self.assertRaisesRegex(ValueError, "fixture.json"):
+                    rs.pick_workflow("textstats")
+
+
+class StartScriptWorkflow(unittest.TestCase):
+    """wb-start.sh on loopback with a stub nanopi and a temp WB_RUNS_DIR."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.runs = os.path.join(tmp.name, "runs")
+        os.mkdir(os.path.join(tmp.name, "bin"))
+        stub = os.path.join(tmp.name, "bin", "nanopi")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(stub, 0o755)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("WB_", "NANOPI_"))}
+        self.env.update(WB_RUNS_DIR=self.runs, WB_HOST="127.0.0.1",
+                        PATH=os.path.dirname(stub) + os.pathsep + os.environ["PATH"])
+
+    def script(self, *args, **env):
+        return subprocess.run(["bash", os.path.join(HERE, "wb-start.sh"), *args], capture_output=True, text=True,
+                              env={**self.env, **env}, timeout=90)
+
+    def test_unknown_workflow_is_refused_before_anything_starts(self):
+        out = self.script("textstats", WB_WORKFLOW="nope")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("未知工作流 'nope'", out.stderr)
+        self.assertFalse(os.path.exists(self.runs))
+
+    @unittest.skipUnless(runner_code.docker_available(), "docker or image unavailable")
+    def test_start_and_stop_with_each_workflow(self):
+        for name, env in (("flywheel-v1", {}), ("flywheel-v2", {"WB_WORKFLOW": "flywheel-v2"})):
+            with self.subTest(workflow=name):
+                try:
+                    out = self.script("textstats", **env)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertIn(f"工作流 {name}", out.stdout)
+                    root = max(os.path.join(self.runs, d) for d in os.listdir(self.runs))
+                    db = sqlite3.connect(os.path.join(root, "ledger.sqlite"))
+                    self.addCleanup(db.close)
+                    self.assertEqual(json.loads(db.execute("SELECT workflow FROM runs").fetchone()[0])["id"], name)
+                finally:
+                    stopped = self.script("stop", "textstats")
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
 
 
 class ResidentStopUnverified(unittest.TestCase):

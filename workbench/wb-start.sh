@@ -28,6 +28,7 @@ usage() {
   WB_RUNS_DIR   运行根目录（默认仓库同级目录 workbench-runs）
   WB_MODEL_E    E 终端的 nanopi --model（可选）
   WB_MODEL_V    V 终端的 nanopi --model（可选）
+  WB_WORKFLOW   工作流（须在 workbench.py 的 WORKFLOWS 中登记）；未设时取 fixture.json 的 "workflow"，再默认 flywheel-v1
 
 任务名须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$
 EOF
@@ -95,6 +96,18 @@ print(runner_code.settings(spec.get("runner"))["image"])' "$name")"; then
   fi
   local image="$info"
 
+  # 工作流: WB_WORKFLOW > fixture.json 的 "workflow" > flywheel-v1；未登记的名称在启动前拒绝
+  local workflow=""
+  if ! workflow="$(cd "$SCRIPT_DIR" && python3 -B -c '
+import sys, resident_setup
+try:
+    print(resident_setup.pick_workflow(sys.argv[1]))
+except ValueError as e:
+    print(e)
+    sys.exit(1)' "$name")"; then
+    die "工作流无效: $workflow"
+  fi
+
   # docker 与本地镜像（不会拉取）
   if ! (cd "$SCRIPT_DIR" && python3 -B -c 'import sys, runner_code
 sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/null 2>&1); then
@@ -116,7 +129,7 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
     echo "注意: $RUNS_DIR/$name 为已停止的旧运行，本次使用新目录（不复用旧账本）: $root"
   fi
 
-  local args=(--root "$root" --host "$HOST" --fixture "$name" --workflow flywheel-v1)
+  local args=(--root "$root" --host "$HOST" --fixture "$name" --workflow "$workflow")
   if [[ -n "${WB_MODEL_E:-}" ]]; then args+=(--model-e "$WB_MODEL_E"); fi
   if [[ -n "${WB_MODEL_V:-}" ]]; then args+=(--model-v "$WB_MODEL_V"); fi
 
@@ -138,7 +151,7 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   printf '#!/usr/bin/env bash\n%s\n' "$launch_v" > "$root/V/run.sh"
   chmod 755 "$root/E/run.sh" "$root/V/run.sh"
 
-  echo "已启动: 任务 $name  根目录 $root"
+  echo "已启动: 任务 $name  工作流 $workflow  根目录 $root"
   echo "终端 1 (E): $root/E/run.sh"
   echo "终端 2 (V): $root/V/run.sh"
   echo "Dashboard: $dash"
