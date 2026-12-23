@@ -128,6 +128,43 @@ open http://127.0.0.1:8765/ui          # then paste the observer_token into the 
 - `dashboard.html` is a single self-contained page (inline CSS/JS, no CDN). It is served with
   `Content-Security-Policy: default-src 'none'; ...` and `X-Content-Type-Options: nosniff`.
 
+### Task list, state machine, shared area, rendered content
+
+Four more read-only `GET` endpoints, derived from the ledger (no writes, no new tables). Admin token: every run;
+observer token: its own run only (other ids: 404); role and watch tokens: 403.
+
+| Route | `Ledger` method | Returns |
+|---|---|---|
+| `/ui/tasks` | `dashboard_tasks` | task summaries with ticket counts and `hidden_v_only` |
+| `/ui/runs/<id>/board` | `dashboard_board` | `states`, `edges`, `transitions`, key `nodes`, `ring` (current step) |
+| `/ui/runs/<id>/shared[?reveal=1]` | `dashboard_shared` | task record, experiments, tickets with history |
+| `/ui/runs/<id>/content[?reveal=1]` | `dashboard_content` | `items`, each with its declared `format`, `text`, `sha256` |
+
+`render.py` (stdlib only) does the parsing on the server, so the page only builds DOM nodes:
+
+- `render_markdown(text)` -> `{"blocks": [...], "fallback": null | "too_large" | "error"}`. Block types: `heading`,
+  `paragraph`, `list`, `table`, `code`, `quote`; inline types: `text`, `code`, `bold`, `link` (http/https only).
+  Raw HTML stays plain text.
+- `highlight(text, format)` -> one list of `[class, fragment]` pairs per line, for `json`, `python`, `diff`;
+  everything else is `plain`.
+
+What an observer sees: without `?reveal=1`, no more than `GET /ui/runs/<id>` and what E can read (`shared` tickets
+as E reads them; `v_only` tickets only counted; no private acceptance files or V's reasons). With `reveal=1`, also the
+private acceptance, the reasons and all tickets as V reads them. Holdout `output_tail` is never returned.
+
+### Preview a candidate before merging
+
+```sh
+python3 -B workbench/preview_dashboard.py [--host H] [--port N]   # from the repository root
+```
+
+It serves only synthetic data (runs `awaiting`, `retry`, `adopted`) from a new ledger in the system temporary
+directory; no docker, and the checkout may be read-only. The first stdout line is JSON: `url`, `admin_token`, and
+`runs.<name>.{run_id, observer_token}`; these tokens work for this preview only. Defaults: `127.0.0.1`, a free port.
+A non-loopback `--host` (including `0.0.0.0`) prints a warning, because tokens then cross the network in plain HTTP.
+Stop with Ctrl-C or SIGTERM; the temporary directory is removed. The preview runs the checkout's code, so run
+untrusted candidates in a container.
+
 ## Design rules (what the code enforces)
 
 - Every read and write requires a Bearer token; unknown tokens get 401. Role comes from the token, never from the request.

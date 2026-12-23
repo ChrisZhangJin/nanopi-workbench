@@ -8,6 +8,7 @@ import hashlib, hmac, json, os, re, sqlite3, sys, threading, time, uuid
 from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
+import render
 import runner_code
 from codetask import PatchError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -99,6 +100,30 @@ TICKET_REQUIRED = ("title", "body", "source", "severity", "owner")
 TICKET_MOVES = {("open", "in_progress"): "owner", ("in_progress", "open"): "owner", ("in_progress", "resolved"): "owner",
                 ("open", "closed"): "V", ("resolved", "closed"): "V", ("resolved", "in_progress"): "V"}
 MASKED = "[已屏蔽]"
+# dashboard /content: per-item cap on the copyable text, and formats of acceptance files by extension
+CONTENT_CAP = 262144
+FILE_FORMATS = {".py": "python", ".json": "json", ".diff": "diff", ".patch": "diff", ".md": "markdown"}
+
+# dashboard state machine, in display order: state -> (label, owner)
+STATES = {"new": ("新建", "V"), "acceptance_frozen": ("验收已冻结", "E"), "plan_ready": ("方案已提交", "E"),
+          "candidate_ready": ("候选已就绪", "runner"), "evidence_ready": ("证据已就绪", "V"),
+          "verdict_fail": ("裁决未通过", "E"), "awaiting_decision": ("待人工决策", "human"),
+          "adopted": ("已采纳", None), "rejected": ("已驳回", None), "decision_rejected": ("人工驳回，E 重试", "E")}
+# (from, to, actor, needs workflow: True/False/None=either, needs human_gate), in display order
+STATE_EDGES = (("new", "acceptance_frozen", "V", None, False),
+               ("acceptance_frozen", "plan_ready", "E", True, False),
+               ("plan_ready", "candidate_ready", "E", True, False),
+               ("acceptance_frozen", "candidate_ready", "E", False, False),
+               ("candidate_ready", "evidence_ready", "runner", None, False),
+               ("evidence_ready", "verdict_fail", "V", None, False),
+               ("evidence_ready", "awaiting_decision", "V", None, False),
+               ("verdict_fail", "plan_ready", "E", True, False),
+               ("verdict_fail", "candidate_ready", "E", False, False),
+               ("awaiting_decision", "adopted", "V", None, True),
+               ("awaiting_decision", "rejected", "V", None, True),
+               ("awaiting_decision", "decision_rejected", "V", None, True),
+               ("decision_rejected", "plan_ready", "E", True, True),
+               ("decision_rejected", "candidate_ready", "E", False, True))
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -277,6 +302,93 @@ def holdout_leak(text, public, private, evidence):
     """True when text copies a holdout name, hash or line. public/private: the frozen acceptance halves (None before
     the freeze); evidence: every evidence_ready payload of the run. Catches copies only, not paraphrases."""
     return _has_marker(text, _holdout_markers(public, private, evidence))
+
+
+def _content_item(item_id, view, attempt, fmt, value):
+    """One /content item: copyable text (cut on a character boundary), its hash and the rendered form."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    raw = text.encode("utf-8", "surrogatepass")
+    truncated = len(raw) > CONTENT_CAP
+    if truncated:
+        cut = CONTENT_CAP
+        while raw[cut] & 0xC0 == 0x80:
+            cut -= 1
+        raw = raw[:cut]
+        text = raw.decode("utf-8", "surrogatepass")
+    item = {"id": item_id, "view": view, "attempt": attempt, "format": fmt, "text": text,
+            "sha256": hashlib.sha256(raw).hexdigest(), "truncated": truncated}
+    if fmt == "markdown":
+        item["doc"] = render.render_markdown(text)
+    else:
+        item["lines"] = render.highlight(text, fmt)
+    return item
+
+
+def _content_sources(detail, shared, attempts):
+    """Item arguments of /content in display order. Everything comes from detail (dashboard_detail) and shared
+    (dashboard_shared) of one caller and reveal; attempts only maps an event seq to its attempt number."""
+    found = {}  # id -> ((table row, order inside the row), view, attempt, format, value); one item per id
+
+    def add(row, order, item_id, view, fmt, value, attempt=None):
+        if value is not None and value != "":
+            found[item_id] = ((row, order), view, attempt, fmt, value)
+
+    def per_round(row, attempt, field, fmt, value, order=0):
+        if attempt is not None:
+            add(row, (attempt, order), f"attempt:{attempt}:{field}", "rounds", fmt, value, attempt)
+
+    add(0, 0, "task", "task", "markdown", detail["run"]["task"])
+    for node in (detail.get("workflow") or {}).get("nodes", []):
+        for i, part in enumerate(("produce", "done")):
+            add(1, (node["id"], i), f"contract:{node['id']}:{part}", "overview", "markdown",
+                (node["contract"] or {}).get(part))
+    acc = detail["acceptance"] or {}
+    plan = acc.get("plan") if isinstance(acc.get("plan"), dict) else {}
+    for i, field in enumerate(("strategy", "criteria")):
+        add(2, i, f"acceptance:plan:{field}", "task", "markdown", plan.get(field))
+    add(3, 0, "acceptance:pass_rule", "task", "text", acc.get("pass_rule"))
+    for i, half in enumerate(("public", "private")):  # detail has "private" only with reveal
+        value = acc.get(half)
+        files = value.get("files") if isinstance(value, dict) else None
+        if isinstance(files, dict):
+            for name, source in files.items():
+                add(4 + i, name, f"acceptance:{half}:{name}", "task",
+                    FILE_FORMATS.get(os.path.splitext(name)[1].lower(), "text"), source)
+        else:
+            add(6, i, f"acceptance:{half}", "task", "json", value)
+
+    plans = {x["attempt"]: x["plan"] for x in shared["experiments"]}
+    for c in detail["candidates"]:
+        n = attempts.get(c["seq"])
+        if plans.get(n) is None:  # toy runs have no experiment records
+            plans[n] = c["plan"]
+        per_round(8, n, "patch", "diff", c["patch"])
+    for n, p in plans.items():
+        for i, field in enumerate(PLAN_FIELDS):
+            per_round(7, n, f"plan:{field}", "markdown", p.get(field) if isinstance(p, dict) else None, i)
+    for ev in detail["evidence"]:
+        n = attempts.get(ev["seq"])
+        public = {k: v for k, v in ev["public"].items() if k != "output_tail"}
+        per_round(9, n, "evidence", "json", {**ev, "public": public})
+        per_round(10, n, "output", "text", ev["public"].get("output_tail"))
+    for v in detail["verdicts"]:
+        n, feedback, reason = attempts.get(v["seq"]), v["feedback"], v["reason"]
+        per_round(11, n, "verdict:summary", "markdown", v["summary"])
+        if feedback is not None:
+            per_round(12, n, "verdict:feedback", "json",
+                      {k: x for k, x in feedback.items() if k != "output_tail"})
+        per_round(13, n, "verdict:reason", "markdown" if isinstance(reason, str) else "json", reason)
+    for d in detail.get("decisions", []):
+        n = attempts.get(d["seq"])
+        per_round(14, n, "decision:reason", "markdown", d["reason"])
+        per_round(15, n, "decision:human_reply", "text", d["human_reply"])
+    for i, t in enumerate(shared["tickets"]):
+        add(16, i, f"ticket:{t['id']}:body", "rounds", "markdown", t["body"], t.get("attempt"))
+        for j, h in enumerate(t["history"]):
+            add(17, (i, j), f"ticket:{t['id']}:note:{j}", "rounds", "markdown", h["note"], t.get("attempt"))
+    for c in detail["chat"]:
+        add(18, c["seq"], f"chat:{c['seq']}", "events", "markdown", c["text"])
+    return [(item_id, *v[1:]) for item_id, v in sorted(found.items(), key=lambda kv: kv[1][0])]
 
 
 class Ledger:
@@ -1014,17 +1126,20 @@ class Ledger:
         """The run's task and its event history (no payloads, no chat); the same for every reading role."""
         with self.lock:
             run, _, _ = self._reader(token)
-            r = self._row(run)
-            spec = json.loads(r["spec"]) if r["spec"] else {}
-            history = [dict(e) for e in self.db.execute(
-                "SELECT seq,kind,actor,at FROM events WHERE run_id=? AND kind<>'chat' ORDER BY seq", (run,))]
-            return {"task": {
-                "run_id": run, "kind": r["kind"], "task": r["task"], "state": r["state"],
-                "fixture": spec.get("fixture"), "base_sha256": spec.get("sha256"),
-                "workflow": json.loads(r["workflow"])["id"] if r["workflow"] is not None else None,
-                "human_gate": r["human_gate"], "candidates": r["candidates"], "max_candidates": r["max_candidates"],
-                "created_at": r["created"], "updated_at": history[-1]["at"] if history else r["created"],
-                "history": history}}
+            return {"task": self._task_view(run)}
+
+    def _task_view(self, run):
+        r = self._row(run)
+        spec = json.loads(r["spec"]) if r["spec"] else {}
+        history = [dict(e) for e in self.db.execute(
+            "SELECT seq,kind,actor,at FROM events WHERE run_id=? AND kind<>'chat' ORDER BY seq", (run,))]
+        return {
+            "run_id": run, "kind": r["kind"], "task": r["task"], "state": r["state"],
+            "fixture": spec.get("fixture"), "base_sha256": spec.get("sha256"),
+            "workflow": json.loads(r["workflow"])["id"] if r["workflow"] is not None else None,
+            "human_gate": r["human_gate"], "candidates": r["candidates"], "max_candidates": r["max_candidates"],
+            "created_at": r["created"], "updated_at": history[-1]["at"] if history else r["created"],
+            "history": history}
 
     def experiment_records(self, token):
         """One record per attempt; the same for every reading role, so only what E may see."""
@@ -1556,6 +1671,224 @@ class Ledger:
                 raise WBError(404, "no such run")
             return self._dashboard_run(run, reveal)
 
+    # --- dashboard data: board, tasks, shared area, content (read-only; derived from runs and events) -------
+    def _viewer(self, token):
+        """None for the admin token, else the observer token's run. 401 unknown token; 403 role and watch tokens."""
+        if token and not token.isascii():  # compare_digest refuses such strings: still an invalid token
+            raise WBError(401, "invalid or missing token")
+        if self._is_admin(token):
+            return None
+        run, role, _ = self._auth(token)
+        if role != "observer":
+            raise WBError(403, "use the observer or admin token")
+        return run
+
+    def _viewed_row(self, token, run_id):
+        own = self._viewer(token)
+        row = self._row(run_id) if own in (None, run_id) else None
+        if row is None:
+            raise WBError(404, "no such run")
+        return row
+
+    def _transitions(self, run):
+        """Every non-chat event as a state switch, with its attempt number (the numbering of _experiments; computed
+        from event order because toy and plain events may carry none)."""
+        out, attempt, planned, submitted = [], 0, False, False
+        for e in self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE run_id=? AND kind<>'chat' "
+                                 "ORDER BY seq", (run,)).fetchall():
+            kind, payload = e["kind"], json.loads(e["payload"])
+            if kind == "plan_ready":
+                attempt, planned, submitted = attempt + 1, True, False
+            elif kind == "candidate_ready":
+                if not (planned and not submitted):
+                    attempt, planned = attempt + 1, False
+                submitted = True
+            prev = out[-1] if out else None
+            out.append({"seq": e["seq"], "from": prev and prev["to"],
+                        "to": "new" if kind == "task_submitted" else kind, "actor": e["actor"], "at": e["at"],
+                        "attempt": None if kind in ("task_submitted", "acceptance_frozen") else attempt or None,
+                        "after_s": e["at"] - prev["at"] if prev else None,
+                        "payload": payload if isinstance(payload, dict) else {}})
+        return out
+
+    @staticmethod
+    def _terminal(state, row):
+        return state in ("adopted", "rejected") or (state == "awaiting_decision" and not row["human_gate"])
+
+    def _task_summary(self, row, transitions, now):
+        title = next((t for t in (line.strip().lstrip("#").strip() for line in re.split(r"\r\n|\r|\n", row["task"]))
+                      if t), "")
+        state, last = row["state"], transitions[-1]["at"] if transitions else row["created"]
+        label, owner = STATES.get(state, (state, None))
+        return {"id": row["id"], "kind": row["kind"], "state": state, "candidates": row["candidates"],
+                "max_candidates": row["max_candidates"], "title": title if len(title) <= 80 else title[:80] + "…",
+                "state_label": label, "owner": owner,
+                "workflow": json.loads(row["workflow"])["id"] if row["workflow"] is not None else None,
+                "human_gate": row["human_gate"], "created_at": row["created"], "updated_at": last,
+                "state_since": last, "elapsed_s": None if self._terminal(state, row) else now - last}
+
+    def dashboard_tasks(self, token):
+        """GET /ui/tasks: visible runs, newest first, with shared ticket counts and the number of v_only ones."""
+        with self.lock:
+            own = self._viewer(token)
+            rows = self.db.execute("SELECT * FROM runs WHERE ? IS NULL OR id=? ORDER BY created DESC, id",
+                                   (own, own)).fetchall()
+            now, tasks = time.time(), []
+            for row in rows:
+                found = self._visible_tickets(row["id"], SCOPES["V"]).values()
+                shared = [t for t in found if t["visibility"] == "shared"]
+                tasks.append({**self._task_summary(row, self._transitions(row["id"]), now),
+                              "tickets": self._ticket_counts(shared), "hidden_v_only": len(found) - len(shared)})
+            return {"scope": "admin" if own is None else "observer", "now": now, "tasks": tasks}
+
+    @staticmethod
+    def _ticket_counts(tickets):
+        return {s: sum(t["status"] == s for t in tickets) for s in TICKET_VALUES["status"]}
+
+    def _shared_view(self, run, reveal):
+        """Without reveal exactly what E reads (masked, no v_only); with reveal what V reads."""
+        tickets = list(self._visible_tickets(run, SCOPES["V" if reveal else "E"]).values())
+        hidden = 0
+        if not reveal:
+            self._mask_tickets(run, tickets)
+            hidden = len(self._visible_tickets(run, SCOPES["V"])) - len(tickets)
+        return {"run_id": run, "reveal": bool(reveal), "task": self._task_view(run),
+                "experiments": self._experiments(run), "tickets": tickets,
+                "ticket_counts": self._ticket_counts(tickets), "hidden_v_only": hidden}
+
+    def dashboard_shared(self, token, run_id, reveal):
+        """GET /ui/runs/<id>/shared?reveal=1."""
+        with self.lock:
+            self._viewed_row(token, run_id)
+            return self._shared_view(run_id, reveal)
+
+    def _nodes(self, row, ts, now):
+        """Key milestones in order: task, acceptance, one group per attempt, then the pending review."""
+        state, wf = row["state"], row["workflow"] is not None
+        done = {}
+        for t in ts:
+            kind = t["to"]
+            key = {"new": "task", "acceptance_frozen": "acceptance", "plan_ready": "plan",
+                   "candidate_ready": "candidate", "evidence_ready": "evidence", "verdict_fail": "verdict",
+                   "awaiting_decision": "verdict"}.get(kind, "review" if kind in DECISION_EVENTS else None)
+            done[key, t["attempt"]] = t
+        count = max((t["attempt"] or 0 for t in ts), default=0)
+        reviewed = {t["attempt"] for t in ts if t["to"] == "awaiting_decision"}
+        upcoming = state in ("acceptance_frozen", "verdict_fail", "decision_rejected") \
+            and row["candidates"] < row["max_candidates"]
+        active = {"new": ("acceptance", None), "plan_ready": ("candidate", count),
+                  "candidate_ready": ("evidence", count), "evidence_ready": ("verdict", count),
+                  "awaiting_decision": ("review", count)}.get(state)
+        if upcoming:
+            active = ("plan" if wf else "candidate", count + 1)
+        wanted = [("task", None), ("acceptance", None)]
+        for a in range(1, count + 1 + upcoming):
+            wanted += [(k, a) for k in (("plan",) if wf else ()) + ("candidate", "evidence", "verdict")
+                       + (("review",) if a in reviewed else ())]
+        if state not in ("awaiting_decision", "adopted", "rejected"):
+            wanted.append(("review", None))
+        labels = {"task": ("任务提交", "V"), "acceptance": ("验收冻结", "V"), "plan": ("方案提交", "E"),
+                  "candidate": ("候选提交", "E"), "evidence": ("测试证据", "runner"), "verdict": ("判定", "V"),
+                  "review": ("人工决定", "human")}
+        out = []
+        for key, a in wanted:
+            node = {"key": key, "label": labels[key][0], "owner": labels[key][1], "attempt": a, "status": "pending",
+                    "seq": None, "at": None, "duration_s": None, "result": None}
+            t = done.get((key, a))
+            if key == "review" and a is None:
+                t = None
+            if t is not None:
+                result = None
+                if key == "evidence":  # a status word only: the board carries no free text (toy payloads are open)
+                    status = t["payload"].get("status")
+                    if isinstance(status, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", status):
+                        result = status
+                elif key == "verdict":
+                    result = t["payload"].get("verdict") if t["payload"].get("verdict") in ("pass", "fail") else None
+                elif key == "review":
+                    result = t["to"]
+                node.update(status="done", seq=t["seq"], at=t["at"], duration_s=t["after_s"], result=result)
+            elif (key, a) == active:
+                since = ts[-1]["at"] if ts else row["created"]
+                node.update(status="active", duration_s=None if self._terminal(state, row) else now - since)
+            out.append(node)
+        return out
+
+    def _ring(self, row, ts):
+        """The one source of the double-ring highlight: where the run is now, what it waits for, what is behind."""
+        state, c, gate = row["state"], row["candidates"], row["human_gate"]
+        wf, left = row["workflow"] is not None, c < row["max_candidates"]
+        retry = "E2" if wf else "E3"
+        redo = (retry, "E", "E", "E 提交方案" if wf else "E 提交候选补丁", c + 1)
+        then = ["E3"] if wf else ["V3"]
+        current, ring, role, waiting, attempt, edge, nxt = {
+            "new": ("V2", "V", "V", "V 冻结验收", None, ("V1", "V2"), [retry]),
+            "acceptance_frozen": (*redo, ("V2", "E1"), then),
+            "plan_ready": ("E3", "E", "E", "E 提交候选补丁", c + 1, ("E2", "E3"), ["V3"]),
+            "candidate_ready": ("V3", "V", "runner", "Runner 运行测试", c, ("E3", "V3"), ["V4"]),
+            "evidence_ready": ("V4", "V", "V", "V 判定", c, ("V3", "V4"), [retry, "H"] if left else ["H"]),
+            "verdict_fail": (*redo, ("V4", "E5"), then),
+            "awaiting_decision": ("H", "H", "human", "人在 V 的 TUI 中决定" if gate else "人在 Workbench 之外决定", c,
+                                  ("V4", "H"), [retry] if gate and left else []),
+            "decision_rejected": (*redo, ("H", "E5"), then),
+        }.get(state, (None, None, None, None, c, None, []))
+        done = set()
+        if any(t["to"] == "acceptance_frozen" for t in ts):
+            done |= {"V1", "V2"}
+        if attempt:
+            nodes = {"plan_ready": "E2", "candidate_ready": "E3", "evidence_ready": "V3", "verdict_fail": "V4",
+                     "awaiting_decision": "V4", **dict.fromkeys(DECISION_EVENTS, "H")}
+            done |= {nodes[t["to"]] for t in ts if t["attempt"] == attempt and t["to"] in nodes}
+            before = [t["to"] for t in ts if t["attempt"] == attempt - 1]
+            if before and before[-1] == "verdict_fail":
+                done |= {"V4", "E4", "E5"}
+            elif before and before[-1] == "decision_rejected":
+                done |= {"H", "E4", "E5"}
+        order = ("E1", "E2", "E3", "E4", "E5", "V1", "V2", "V3", "V4", "V5", "H", "X")
+        return {"current": current, "ring": ring, "role": role, "waiting_for": waiting,
+                "since": ts[-1]["at"] if ts else row["created"], "attempt": attempt,
+                "terminal": self._terminal(state, row), "active_edge": edge and {"from": edge[0], "to": edge[1]},
+                "completed": [n for n in order if n in done], "next": nxt}
+
+    def dashboard_board(self, token, run_id):
+        """GET /ui/runs/<id>/board: state machine, milestones and ring, from the ledger alone (no workflow files)."""
+        with self.lock:
+            row = self._viewed_row(token, run_id)
+            ts, now = self._transitions(run_id), time.time()
+            wf, gate, current = row["workflow"] is not None, row["human_gate"] is not None, row["state"]
+            edges = []
+            for a, b, actor, needs_wf, needs_gate in STATE_EDGES:
+                if needs_wf in (None, wf) and (gate or not needs_gate):
+                    hits = [t["at"] for t in ts if (t["from"], t["to"]) == (a, b)]
+                    edges.append({"from": a, "to": b, "actor": actor, "count": len(hits),
+                                  "last_at": hits[-1] if hits else None})
+            used = {e[k] for e in edges for k in ("from", "to")}
+            states = []
+            for state, (label, owner) in STATES.items():
+                if state not in used:
+                    continue
+                terminal = self._terminal(state, row)
+                entries = [i for i, t in enumerate(ts) if t["to"] == state]
+                total = 0 if terminal else sum(
+                    (ts[i + 1]["at"] if i + 1 < len(ts) else now if state == current else ts[i]["at"]) - ts[i]["at"]
+                    for i in entries)
+                states.append({"id": state, "label": label, "owner": owner, "terminal": terminal,
+                               "current": state == current, "visits": len(entries),
+                               "first_at": ts[entries[0]]["at"] if entries else None,
+                               "last_at": ts[entries[-1]]["at"] if entries else None, "total_s": total})
+            return {"now": now, "run": self._task_summary(row, ts, now), "states": states, "edges": edges,
+                    "transitions": [{k: v for k, v in t.items() if k != "payload"} for t in ts],
+                    "nodes": self._nodes(row, ts, now), "ring": self._ring(row, ts)}
+
+    def dashboard_content(self, token, run_id, reveal):
+        """GET /ui/runs/<id>/content?reveal=1. Filtered first (the two dashboard views), rendered afterwards."""
+        with self.lock:
+            self._viewed_row(token, run_id)
+            sources = _content_sources(self._dashboard_run(run_id, reveal), self._shared_view(run_id, reveal),
+                                       {t["seq"]: t["attempt"] for t in self._transitions(run_id)})
+        # rendering can take seconds on large items: outside the ledger lock
+        return {"run_id": run_id, "reveal": bool(reveal), "items": [_content_item(*s) for s in sources]}
+
     def _run_of(self, token):
         r = self.db.execute("SELECT run_id FROM tokens WHERE token=?", (token or "",)).fetchone()
         return r["run_id"] if r else None
@@ -1621,6 +1954,7 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/tickets"): lambda: L.tickets(t, self.status_filter(query)),
             ("POST", "/tickets"): lambda: L.create_ticket(t, *self.ticket_request(d)),
             ("GET", "/ui/runs"): lambda: self.ui_runs(L, t),
+            ("GET", "/ui/tasks"): lambda: L.dashboard_tasks(t),
             ("POST", "/ack"): lambda: L.ack(t, d["id"]),
             ("POST", "/transition"): lambda: L.transition(t, d["target"], d.get("payload"), d.get("key")),
             ("POST", "/say"): lambda: L.say(t, d.get("text"), d.get("key")),
@@ -1636,6 +1970,12 @@ class Handler(BaseHTTPRequestHandler):
             run_id = path[len("/ui/runs/"):]
             reveal = "reveal=1" in query.split("&")
             fn = lambda: L.dashboard_detail(t, run_id, reveal)
+            part = re.fullmatch(r"([^/]*)/(board|shared|content)", run_id)
+            if part:
+                rid, view = part.groups()
+                fn = {"board": lambda: L.dashboard_board(t, rid),
+                      "shared": lambda: L.dashboard_shared(t, rid, reveal),
+                      "content": lambda: L.dashboard_content(t, rid, reveal)}[view]
         if fn is None:
             return self.send(404, {"error": "not found"})
         self.send(200, fn())
@@ -1667,6 +2007,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
         if path == "/ui":
             return self.serve_ui()
         if path.startswith("/ui/runs"):

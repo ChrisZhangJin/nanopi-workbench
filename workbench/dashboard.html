@@ -69,8 +69,17 @@ tr:last-child td { border-bottom:none; }
 .flow-svg .edge { fill:none; stroke-width:3; stroke-linecap:round; }
 .flow-svg .edge.muted { stroke-width:2.5; }
 .flow-svg .edge.retry { stroke-dasharray:8 6; }
-.flow-svg .edge.live { stroke-dasharray:10 7; animation:edge-flow 1.1s linear infinite; }
-@keyframes edge-flow { to { stroke-dashoffset:-34; } }
+.flow-svg .edge[data-active] { stroke-width:7; stroke-dasharray:14 8; }
+.flow-svg.moving .edge[data-active] { animation:edge-flow 1.1s linear infinite; }
+@keyframes edge-flow { to { stroke-dashoffset:-44; } }
+.flow-svg.moving .s-current rect { animation:pulse 1.8s ease-in-out infinite; }
+@keyframes pulse { 50% { stroke-width:11; stroke-opacity:.6; } }
+.flow-svg.changed .callout { animation:appear .7s ease-out 1; }
+@keyframes appear { from { opacity:0; } }
+.flow-svg .callout rect { fill:#0b0f18; stroke:#ffd23f; stroke-width:2; }
+.flow-svg .tag { font-size:13px; font-weight:700; paint-order:stroke; stroke:#0f1420; stroke-width:4px; }
+.flow-now { margin:8px 0; font-size:15px; overflow-wrap:anywhere; }
+.flow-now strong { color:#ffd23f; }
 .flow-svg text { fill:var(--fg); }
 .flow-svg .lab { font-size:15px; font-weight:700; }
 .flow-svg .st { font-size:12px; font-weight:500; }
@@ -89,7 +98,10 @@ tr:last-child td { border-bottom:none; }
 .fnode.s-x.s-done rect { fill:#17273f; }
 .fnode.s-none rect { fill:transparent; stroke-dasharray:7 5; }
 .fnode.s-none text { fill:#8a97ad; }
-.fnode.s-next rect { stroke:#fff; stroke-width:4; }
+.fnode.s-next rect { stroke:#fff; stroke-width:3; stroke-dasharray:3 4; }
+.fnode.s-current rect { fill:#4a3d0c; stroke:#ffd23f; stroke-width:7; }
+.fnode.s-current text { fill:#fff; }
+.flow-svg .fnode.s-current rect { stroke:#ffd23f; }
 .fnode:hover rect { filter:brightness(1.3); }
 .fnode[aria-pressed="true"] rect { stroke:#fff; stroke-width:4; }
 .fnode:focus-visible rect { stroke:#fff; stroke-width:4; }
@@ -108,7 +120,7 @@ tr:last-child td { border-bottom:none; }
 .diff { max-height:360px; }
 .flow-controls { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
 @media (max-width:700px) { .flow-hint { display:block; } .flow-svg { min-width:900px; } }
-@media(prefers-reduced-motion:reduce) { .flow-svg .edge.live { animation:none; stroke-dasharray:none; } }
+@media(prefers-reduced-motion:reduce) { .flow-svg *, .flow-now { animation:none !important; transition:none !important; } }
 pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:400px; overflow:auto; }
 details { border-bottom:1px solid var(--line); padding:8px 0; }
 summary { cursor:pointer; }
@@ -139,7 +151,56 @@ summary { cursor:pointer; }
 .task-body ul { margin:4px 0; padding-left:20px; }
 .task-body code { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px;
                   background:var(--card2); border:1px solid var(--line); border-radius:4px; padding:0 4px; }
-@media(max-width:700px) { .lanes { grid-template-columns:1fr; } main { padding:12px; } table { min-width:650px; } }
+#board-tasks { display:flex; flex-direction:column; gap:4px; max-height:108px; overflow-y:auto; margin-top:8px; }
+.task-row { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; text-align:left; font-size:12px; padding:4px 10px; overflow-wrap:anywhere; flex:0 0 auto; }
+.task-row[aria-current] { border-color:var(--accent); }
+.nodes { list-style:none; padding:0; margin:0; }
+.nodes li { padding:3px 10px; border-left:3px solid var(--line); }
+.nodes li.n-done { border-color:var(--ok); }
+.nodes li.n-active { border-color:#ffd23f; background:var(--card2); }
+.ticket { margin:8px 0; overflow-wrap:anywhere; }
+.item { margin:6px 0 12px; min-width:0; }
+.item h4 { font-size:13px; margin:8px 0 4px; color:var(--accent); }
+.md { overflow-wrap:anywhere; }
+.md p { margin:4px 0; white-space:pre-wrap; }
+.md ul, .md ol { margin:4px 0; padding-left:22px; }
+.md h3, .md h4, .md h5, .md h6 { font-size:14px; margin:12px 0 4px; color:var(--fg); }
+.md h3 { font-size:16px; }
+.md blockquote { margin:6px 0; padding:2px 10px; border-left:3px solid var(--line); color:var(--dim); }
+.md a { color:var(--accent); }
+.md code { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; background:var(--card2);
+           border:1px solid var(--line); border-radius:4px; padding:0 4px; }
+.md table { width:auto; margin:4px 0; }
+.md th, .md td { border:1px solid var(--line); overflow-wrap:normal; word-break:normal; }
+.md th { background:var(--card); color:var(--fg); }
+.codeblock { border:1px solid var(--line); border-radius:6px; background:#0b0f18; margin:6px 0; min-width:0; }
+.codebar { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:3px 8px; border-bottom:1px solid var(--line); }
+.codebar button { font-size:12px; padding:1px 10px; }
+.codeblock details { border:0; padding:4px 0 0; }
+.codeblock summary { padding:0 8px; color:var(--dim); font-size:12px; }
+pre.code { counter-reset:ln; margin:0; padding:6px 0; white-space:pre; overflow:auto; max-height:460px;
+           overflow-wrap:normal; font:12px/1.5 ui-monospace, Menlo, Consolas, monospace; }
+.cl { display:block; width:max-content; min-width:100%; padding-right:10px; min-height:1.5em; }
+.cl::before { counter-increment:ln; content:counter(ln); display:inline-block; width:4ch; margin:0 10px 0 6px;
+              text-align:right; color:#5f6b85; user-select:none; }
+.bg-add { background:#12351f; }
+.bg-del { background:#40191d; }
+.hl-key { color:#7cc4ff; }
+.hl-string { color:#a5d98a; }
+.hl-number { color:#f2b077; }
+.hl-literal, .hl-keyword { color:#d79cf0; }
+.hl-comment, .hl-meta { color:var(--dim); }
+.hl-hunk { color:var(--accent); }
+.hl-add { color:#7ee2a0; }
+.hl-del { color:#ff9da0; }
+.copybuf { position:fixed; top:0; left:0; width:1px; height:1px; opacity:0; }
+#app, #detail, [role=tabpanel], #attempts section, #board-shared > div { min-width:0; max-width:100%; }
+header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #board-shared { overflow-wrap:anywhere; }
+#board-states td, #board-states th, #board-shared td, #board-shared th { overflow-wrap:normal; }
+#board-states table, #board-shared table { min-width:560px; }
+#runsel { max-width:100%; min-width:0; }
+@media(max-width:700px) { .md table { min-width:0; } header .l { min-width:0; max-width:100%; } }
+@media(max-width:700px) { .lanes { grid-template-columns:1fr; } main { padding:12px; } table:not(.md table) { min-width:650px; } }
 </style>
 </head>
 <body>
@@ -176,6 +237,7 @@ summary { cursor:pointer; }
     <section id="detail">
       <h2>任务与交接</h2>
       <div id="status" class="card status-card"></div>
+      <div id="board-tasks"></div>
       <div class="tabs" id="tabs" role="tablist" aria-label="看板内容">
         <button type="button" role="tab" id="tab-overview" data-tab="overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">概览</button>
         <button type="button" role="tab" id="tab-task" data-tab="task" aria-controls="panel-task" aria-selected="false" tabindex="-1">任务与验收</button>
@@ -184,6 +246,8 @@ summary { cursor:pointer; }
       </div>
       <div role="tabpanel" id="panel-overview" aria-labelledby="tab-overview" tabindex="0">
         <div id="flow" class="flow"></div>
+        <div id="board-nodes"></div>
+        <div id="board-states"></div>
       </div>
       <div role="tabpanel" id="panel-task" aria-labelledby="tab-task" tabindex="0" class="hidden">
         <div id="task" class="task-body"></div>
@@ -193,12 +257,14 @@ summary { cursor:pointer; }
         <h2>每轮泳道</h2>
         <div id="lanes"></div>
         <h2>每轮记录</h2><div id="attempts"></div>
+        <h2>共享区</h2><div id="board-shared"></div>
       </div>
       <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" tabindex="0" class="hidden">
         <div class="card table-wrap" style="padding:0"><table>
           <thead><tr><th>序号</th><th>时间</th><th>事件</th><th>角色</th><th>轮次</th><th>交接给</th></tr></thead>
           <tbody id="timeline"><tr><td class="dim">–</td></tr></tbody>
         </table></div>
+        <h2>消息</h2><div id="chat"></div>
       </div>
       <p class="dim" style="margin-top:24px">只读视图：观察者不能写入、确认或领取工作。
         未勾选“显示私有内容”时，隐藏测试与私有内容保持隐藏；详情请求会附加
@@ -213,6 +279,8 @@ const $ = id => document.getElementById(id);
 const POLL_MS = 4000, STALL_S = 600;
 let sel = null, timer = null, reveal = false, runs = [];
 let viewGen = 0;  // bumped whenever the view changes (run switch, reveal off, logout): late responses are dropped
+let flowRing = null, flowPicked = false, detailKey = '', boardData = null, sharedData = null, contentItems = null;
+const contentById = new Map(), drawnSig = new Map();
 
 function esc(s) {
   return String(s).replace(/[&<>"']/g,
@@ -297,7 +365,7 @@ window.addEventListener('hashchange', () => showTab(tabFromHash()));
 showTab(tab);
 
 function selectRun(id) {
-  sel = id; viewGen++;
+  sel = id; clearPrivate();  // also bumps viewGen: nothing of the previous run stays or arrives late
   shown($('notfound'), false);
   try { location.hash = hashFor(); } catch (e) {}
   pollOnce();
@@ -377,7 +445,7 @@ function renderLanes(d) {
     const r = document.createElement('div'); r.className = 'lane-r'; r.textContent = line;
     b.append(h, t, r);
     b.onclick = () => {  // the flow diagram lives on the overview tab
-      flowAttempt = attempt; flowNode = node; flowSignature = ''; renderFlow(flowData);
+      pickAttempt(attempt); flowNode = node; flowSignature = ''; renderFlow(flowData);
       selectTab('overview'); $('tab-overview').focus({ preventScroll: true }); $('tabs').scrollIntoView();
     };
     return b;
@@ -420,7 +488,7 @@ function renderLanes(d) {
   }
 }
 
-let flowRun = null, flowAttempt = null, flowNode = 'V2', flowSignature = '';
+let flowLatest = null, flowRun = null, flowAttempt = null, flowNode = 'V2', flowSignature = '';
 let flowData = null, flowNodes = null, flowRoot = null;
 const FLOW_NS = 'http://www.w3.org/2000/svg';
 const FLOW_COLOR = { e: '#e99049', v: '#42bcb3', r: '#e5484d', g: '#39c26d', m: '#5f6b85' };
@@ -558,6 +626,7 @@ function dFold(det, summary, el, open) {
   d.appendChild(el);
   det.appendChild(d);
 }
+function dFold0(summary, text) { const h = dEl('div'); dFold(h, summary, dEl('pre', text)); return h; }
 function dList(items) {
   const ul = dEl('ul');
   for (const s of items) ul.appendChild(dEl('li', s));
@@ -614,10 +683,16 @@ function dTestNames(acc) {
   return out;
 }
 // workflow contract summary (registry contract file): title, 必须产出, 完成标准
-function dContract(det, c) {
+// append the formatted content item, or the plain fallback until it has arrived
+function dItem(det, id, fallback) {
+  const it = contentById.get(id);
+  if (it) det.appendChild(itemEl(it)); else if (fallback) det.appendChild(fallback());
+  return !!it;
+}
+function dContract(det, c, node) {
   dHead(det, '契约 · ' + (c.title || c.path), c.path);
-  if (c.produce) dFold(det, '必须产出', dEl('pre', c.produce), true);
-  if (c.done) dFold(det, '完成标准', dEl('pre', c.done), true);
+  for (const part of ['produce', 'done'])
+    if (c[part]) dItem(det, 'contract:' + node + ':' + part, () => dEl('pre', c[part]));
 }
 function flowBody(id, det, x) {
   const A = x.A;
@@ -633,15 +708,15 @@ function flowBody(id, det, x) {
     dHead(det, '验收（已冻结）', x.accEv ? dProv(null, x.accEv.seq, x.accEv.at, x.accEv.actor || 'V') : null);
     if (!plan.strategy && !plan.criteria) dText(det, 'V 未提交测试策略');
     else {
-      dText(det, 'V 测试策略：' + (plan.strategy ? plan.strategy : '未记录'));
-      dText(det, '验收标准：' + (plan.criteria ? plan.criteria : '未记录'));
+      for (const [k, v, id] of [['V 测试策略', plan.strategy, 'strategy'], ['验收标准', plan.criteria, 'criteria']])
+        dItem(det, 'acceptance:plan:' + id, () => dEl('p', k + '：' + (v || '未记录')));
     }
     dText(det, '通过规则：所有测试套件通过（all suites pass）');
     const names = dTestNames(x.acc);
     dFold(det, '公开测试用例（' + names.length + ' 例）',
       names.length ? dList(names.map(t => t.file + ' · ' + t.name)) : dEl('p', '无公开测试用例记录'));
     for (const [name, src] of Object.entries((x.acc.public && x.acc.public.files) || {}))
-      dFold(det, '公开测试源码 · ' + name, dEl('pre', String(src)));
+      dItem(det, 'acceptance:public:' + name, () => dFold0('公开测试源码 · ' + name, String(src)));
     const p = dEl('p');
     p.appendChild(dGloss('隐藏测试', '不公开的验收用例，只显示数量，内容不展示'));
     p.appendChild(document.createTextNode('：' + (x.hiddenM ?? '?') + ' 例'));
@@ -658,14 +733,14 @@ function flowBody(id, det, x) {
       const p = x.wfA.plan;
       if (!p) { dHead(det, 'E 方案', null); dText(det, '本轮尚未提交方案（plan_ready）'); return; }
       dHead(det, 'E 方案（plan_ready，先于候选）', dProv(A, p.seq, p.at, 'E'));
-      for (const [k, v] of [['假设', p.hypothesis], ['实现', p.approach], ['自测', p.verification],
-        ['相对上一轮的改动', p.changes]]) if (v != null) dText(det, k + '：' + v);
+      for (const k of ['hypothesis', 'approach', 'verification', 'changes'])
+        if (p[k] != null) dItem(det, 'attempt:' + A + ':plan:' + k, () => dEl('p', FIELD_ZH[k] + '：' + p[k]));
       if (p.evidence_seq != null) dText(det, '依据：上一轮测试证据 · 事件 #' + p.evidence_seq);
       return;
     }
     const ap = x.c && x.c.plan && x.c.plan.approach;
     dHead(det, 'E 方案', x.c ? dProv(A, x.c.seq, x.c.at, 'E') : null);
-    dText(det, ap ? String(ap) : 'E 本轮未提交方案（旧版流程不要求）');
+    dItem(det, 'attempt:' + A + ':plan:approach', () => dEl('p', ap ? String(ap) : 'E 本轮未提交方案（旧版流程不要求）'));
     return;
   }
   if (id === 'E3') {
@@ -678,7 +753,8 @@ function flowBody(id, det, x) {
     fp.appendChild(dGloss('补丁指纹', '补丁内容的 sha256 摘要，用于确认同一份补丁'));
     fp.appendChild(document.createTextNode('（sha256）：' + (c.sha256_full || c.sha256 || '–')));
     det.appendChild(fp);
-    dFold(det, '统一差异（unified diff）', c.patch ? dDiff(c.patch) : dEl('p', '无补丁内容'), true);
+    dHead(det, '统一差异（unified diff）', null);
+    dItem(det, 'attempt:' + A + ':patch', () => c.patch ? dDiff(c.patch) : dEl('p', '无补丁内容'));
     return;
   }
   if (id === 'E4' || id === 'E5') {
@@ -696,7 +772,7 @@ function flowBody(id, det, x) {
     const fv = x.vds.find(v => v.seq === x.failEv.seq);
     dHead(det, 'E 收到的判定反馈', dProv(A, x.failEv.seq, x.failEv.at, 'V'));
     const fb = fv && fv.feedback && fv.feedback.public;
-    dText(det, fb ? dTextOf(fb) : '无公开反馈');
+    dItem(det, 'attempt:' + A + ':verdict:feedback', () => dEl('pre', fb ? dTextOf(fb) : '无公开反馈'));
     return;
   }
   if (id === 'V3') {
@@ -710,7 +786,7 @@ function flowBody(id, det, x) {
     ]));
     if (pub.timed_out) dText(det, '公开测试超时。');
     dText(det, suiteSummary(e));
-    if (pub.output_tail) dFold(det, '运行输出（末尾）', dEl('pre', String(pub.output_tail)));
+    if (pub.output_tail) dItem(det, 'attempt:' + A + ':output', () => dFold0('运行输出（末尾）', String(pub.output_tail)));
     dText(det, '隔离：' + dIsolation(e.isolation));
     return;
   }
@@ -721,9 +797,11 @@ function flowBody(id, det, x) {
     dHead(det, 'V 判定', dProv(A, x.endEv.seq, x.endEv.at, 'V'));
     dText(det, '结果：' + (passed ? '通过' : '未通过'));
     const fb = v && v.feedback && v.feedback.public;
-    if (x.wfA && x.wfA.verdict && x.wfA.verdict.summary) dText(det, 'V 公开摘要：' + x.wfA.verdict.summary);
-    dText(det, '公开反馈：' + (fb ? dTextOf(fb) : '无公开反馈'));
-    dText(det, '判定理由：' + (v && v.reason ? v.reason : (reveal ? '无判定理由' : '判定理由需勾选显示私有内容')));
+    const sum = x.wfA && x.wfA.verdict && x.wfA.verdict.summary;
+    if (sum) dItem(det, 'attempt:' + A + ':verdict:summary', () => dEl('p', 'V 公开摘要：' + sum));
+    dItem(det, 'attempt:' + A + ':verdict:feedback', () => dEl('pre', '公开反馈：' + (fb ? dTextOf(fb) : '无公开反馈')));
+    if (!(v && v.reason)) dText(det, '判定理由：' + (reveal ? '无判定理由' : '判定理由需勾选显示私有内容'));
+    else dItem(det, 'attempt:' + A + ':verdict:reason', () => dEl('pre', '判定理由：' + dTextOf(v.reason)));
     return;
   }
   if (id === 'human') {
@@ -755,15 +833,25 @@ function flowBody(id, det, x) {
 }
 function renderFlowDetail() {
   if (!flowRoot || !flowNodes || !flowCtx) return;
-  const det = flowRoot.querySelector('.flow-detail');
+  let det = flowRoot.querySelector('.flow-detail');
   if (!det) return;
   const n = flowNodes.find(x => x.id === flowNode) || flowNodes[0];
-  det.textContent = '';
-  det.appendChild(dEl('strong', n.label + ' · ' + n.state + (n.isNext ? '（待接手）' : ''), 'flow-head'));
+  const host = det;
+  det = dEl('div');
+  det.appendChild(dEl('strong', n.label + ' · ' + n.state + (n.isNext ? '（当前）' : ''), 'flow-head'));
   const regId = n.id === 'human' ? 'H' : n.id === 'exchange' ? 'X' : n.id;
   const wn = flowCtx.wf ? (flowCtx.wf.nodes || []).find(x => x.id === regId) : null;
-  if (wn && wn.contract) dContract(det, wn.contract);
+  if (wn && wn.contract) dContract(det, wn.contract, regId);
   flowBody(n.id, det, flowCtx);
+  const key = n.id + '|' + [...det.querySelectorAll('[data-item]')].map(x => x.getAttribute('data-item') + (contentById.get(x.getAttribute('data-item')) || {}).sha256).join() + det.textContent;
+  if (host.dataset.sig === key) return;
+  host.dataset.sig = key;
+  // unchanged items keep their element, so their folds stay open
+  for (const x of det.querySelectorAll('[data-item]')) {
+    const old = host.querySelector('[data-item="' + CSS.escape(x.dataset.item) + '"]');
+    if (old && old.dataset.sha === x.dataset.sha) x.replaceWith(old);
+  }
+  host.replaceChildren(...det.childNodes);
 }
 
 function selectFlowNode(id) {
@@ -776,16 +864,26 @@ function selectFlowNode(id) {
   renderFlowDetail();
 }
 
+function pickAttempt(n) {
+  flowAttempt = n;
+  flowPicked = n !== flowLatest;  // choosing the latest again goes back to following the run
+}
+// elapsed time changes on every poll: update the text in place, never rebuild for it
+function updateElapsed() {
+  const el = $('flow').querySelector('.flow-now .elapsed');
+  if (el && flowRing) el.textContent = ' · 已 ' + fmtDur(flowRing.now - flowRing.ring.since);
+}
 function renderFlow(d) {
   flowData = d;
   const run = d.run || {};
-  if (flowRun !== run.id) { flowRun = run.id; flowAttempt = null; flowNode = 'V2'; flowSignature = ''; }
+  if (flowRun !== run.id) { flowRun = run.id; flowAttempt = null; flowPicked = false; flowNode = 'V2'; flowSignature = ''; }
   const events = d.timeline || [];
   const cands = d.candidates || [], evs = d.evidence || [], vds = d.verdicts || [];
   const attempts = attemptsOf(d);
   // The workflow already lists an empty next attempt when the human returns a patch to E.
-  if (flowAttempt == null && run.state === 'decision_rejected') flowAttempt = run.candidates;
-  if (!attempts.includes(flowAttempt)) flowAttempt = attempts.length ? attempts[attempts.length - 1] : null;
+  flowLatest = run.state === 'decision_rejected' && attempts.includes(run.candidates) ? run.candidates
+    : attempts.length ? attempts[attempts.length - 1] : null;
+  if (!flowPicked || !attempts.includes(flowAttempt)) { flowAttempt = flowLatest; flowPicked = false; }
   const A = flowAttempt;
   const c = cands.find(x => x.attempt === A) || null;
   const e = evs.find(x => x.attempt === A) || null;
@@ -811,12 +909,6 @@ function renderFlow(d) {
   const dV = flowDur(e && e.at, endV && endV.at);
   const crit = acc && acc.plan && acc.plan.criteria ? String(acc.plan.criteria) : '未记录';
   const approachOk = !!(c && c.plan && c.plan.approach);
-  const owner = d.next_owner || run.next_owner || (run.state === 'awaiting_decision' ? 'human' : null);
-  let ownerId = null;
-  if (owner === 'runner') ownerId = 'V3';
-  else if (owner === 'human' || owner === '人工') ownerId = 'human';
-  else if (owner === 'V') ownerId = e ? 'V4' : 'V2';
-  else if (owner === 'E') ownerId = c ? 'E3' : 'E2';
   const exLines = ['公开验收 ' + (pubN ?? '?') + ' 例', '候选 ' + cands.length + ' 个', '证据 ' + evs.length + ' 份'];
 
   const nodes = [
@@ -855,11 +947,9 @@ function renderFlow(d) {
   const wfA = wfAttempt(d, A);
   const wfKey = { exchange: null, human: 'H' };
   if (wf && wfA) {
-    const cur = wf.current || {};
     for (const n of nodes) {
       const key = n.id in wfKey ? wfKey[n.id] : n.id;
       const s = key && wfA.steps ? wfA.steps[key] : null;
-      n.isNext = !!cur.node && key === cur.node && cur.owner !== 'human' && (cur.attempt == null || cur.attempt === A);
       if (!s || (key === 'V3' && e)) continue;
       n.done = s.status === 'done';
       n.wfStatus = s.status;
@@ -868,11 +958,17 @@ function renderFlow(d) {
              not_applicable: '本版本不适用', unimplemented: '当前版本未实现' }[s.status] || s.status);
     }
   }
+  // ring from /board; a past attempt picked in the selector shows no current / next marker and no motion
+  const ring = flowRing && flowRing.run === run.id ? flowRing.ring : null;
+  const live = !!ring && (!flowPicked || A === ring.attempt);
+  const nodeId = k => k === 'H' ? 'human' : k === 'X' ? 'exchange' : k;
   for (const n of nodes) {
     n.crit = crit;
-    if (n.isNext === undefined) n.isNext = n.id === ownerId;
-    const prefix = n.isNext && n.wfStatus !== 'ready' ? '待接手 · ' : '';
-    n.disp = flowFit(prefix + n.state, 190);
+    const is = list => list.some(k => nodeId(k) === n.id);
+    n.ringState = !live ? (n.done ? 'done' : 'idle') : is([ring.current]) ? 'current' : is(ring.next) ? 'next'
+      : is(ring.completed) ? 'done' : 'idle';
+    n.isNext = n.ringState === 'current';
+    n.disp = flowFit(n.state, 190);
   }
   // retry edge animates only once the next attempt's plan_ready follows this verdict_fail
   const nextPlanned = !!(wf && wf.attempts && wf.attempts.some(a => a.attempt === A + 1 && a.plan));
@@ -901,7 +997,7 @@ function renderFlow(d) {
   const drawn = [];
   for (const [f, t, k] of FLOW_RING_EDGES) {
     const arc = flowRingArc(k, f, t);
-    drawn.push({ kind: 'ring', d: arc.d, ring: k === 'E' ? 'e' : 'v', mid: arc.mid,
+    drawn.push({ kind: 'ring', from: f, to: t, d: arc.d, ring: k === 'E' ? 'e' : 'v', mid: arc.mid,
       label: (f === 'E5' && t === 'E1') ? '再开始' : null });
   }
   for (const x of cross) {
@@ -910,19 +1006,38 @@ function renderFlow(d) {
       T.slice(1).map(p => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
     // the retry caption sits in the open gap above its bottom route, clear of the human box and the E5 node
     const mid = x.retry && !x.human ? [636, 796] : flowAt(T, 0.5);
-    drawn.push({ kind: 'cross', d: dd, ring: x.ring, live: x.live, retry: !!x.retry, human: !!x.human, label: x.label,
+    drawn.push({ kind: 'cross', from: x.from, to: x.to, d: dd, ring: x.ring, live: x.live, retry: !!x.retry, human: !!x.human, label: x.label,
       dur: x.live ? x.dur : null, mid: mid });
+  }
+  const edge = live && ring.active_edge;
+  if (edge) {
+    const from = nodeId(edge.from), to = nodeId(edge.to);
+    let hit = drawn.find(x => x.from === from && x.to === to);
+    if (!hit) {  // not one of the recorded handoffs (e.g. a human return before its record): draw it
+      const T = flowTrim([fp(from), [(fp(from)[0] + fp(to)[0]) / 2, 700], fp(to)], from, to);
+      hit = { kind: 'cross', from, to, ring: 'e', d: 'M' + T[0].join(' ') + ' Q ' + T[1].join(' ') + ' ' + T[2].join(' '), mid: flowAt(T, 0.5) };
+      drawn.push(hit);
+    }
+    hit.active = true;
   }
   const evEvent = events.find(x => x.kind === 'evidence_ready' && x.attempt === A) || null;
   const evSeq = e && e.seq != null ? e.seq : (evEvent ? evEvent.seq : null);
   const evAt = e && e.at != null ? e.at : (evEvent ? evEvent.at : null);
   flowNodes = nodes;
   flowCtx = { A, c, e, acc, accEv, taskEv, failEv, awaitEv, endEv, endV, vds, evSeq, evAt, hiddenM, wf, wfA, dec, gated };
-  const signature = JSON.stringify([run.id, A, nodes.map(n => [n.id, n.disp, n.done, n.isNext]), drawn.map(x => [x.d, x.live, x.label, x.dur])]);
+  const signature = JSON.stringify([run.id, run.state, A, attempts, live && ring, nodes.map(n => [n.id, n.disp, n.done, n.ringState]),
+    drawn.map(x => [x.d, x.live, x.label, x.dur, x.active])]);
   if (signature === flowSignature) { renderFlowDetail(); return; }
   flowSignature = signature;
 
-  const root = $('flow'); root.textContent = '';
+  const root = $('flow');
+  const oldScroll = root.querySelector('.flow-scroll'), left = oldScroll ? oldScroll.scrollLeft : null;
+  const oldDetail = root.querySelector('.flow-detail');
+  // one short transition only when the run moved to another node or state
+  const ringKey = live ? [run.id, run.state, ring.current, ring.attempt].join() : '';
+  const changed = !!ringKey && !!drawnSig.get('ring') && drawnSig.get('ring') !== ringKey;
+  if (ringKey) drawnSig.set('ring', ringKey);
+  root.textContent = '';
   const controls = document.createElement('div'); controls.className = 'flow-controls';
   const title = document.createElement('strong'); title.textContent = '工作流 · ' + stateZh(run.state);
   const lab = document.createElement('label'); lab.setAttribute('for', 'flow-attempt'); lab.textContent = '轮次';
@@ -936,11 +1051,12 @@ function renderFlow(d) {
   } else { const o = document.createElement('option'); o.textContent = '暂无轮次'; selEl.appendChild(o); }
   selEl.onchange = ev => {
     const want = attempts.find(n => String(n) === ev.target.value);
-    if (want !== undefined && want !== flowAttempt) { flowAttempt = want; renderFlow(d); }
+    if (want !== undefined && want !== flowAttempt) { pickAttempt(want); renderFlow(flowData); }
   };
   controls.append(title, lab, selEl);
 
-  const svg = flowSvgEl('svg', { viewBox: '0 0 1200 840', class: 'flow-svg', role: 'group',
+  const moving = live && !ring.terminal;
+  const svg = flowSvgEl('svg', { viewBox: '0 0 1200 840', class: 'flow-svg' + (moving ? ' moving' : '') + (moving && changed ? ' changed' : ''), role: 'group',
     'aria-label': 'E 演化环与 V 验证环双环工作流图' });
   const defs = flowSvgEl('defs');
   for (const k in FLOW_COLOR) {
@@ -960,26 +1076,31 @@ function renderFlow(d) {
     svgText('rtitle', 950, 400, 'nanopi-V 验证环'), svgText('rsub', 950, 420, '独立 orchestrator'));
   for (const x of drawn) {
     if (x.kind === 'ring') {
-      svg.appendChild(flowSvgEl('path', { class: 'edge', d: x.d, stroke: FLOW_COLOR[x.ring],
-        'marker-end': 'url(#ar-' + x.ring + ')' }));
+      const path = flowSvgEl('path', { class: 'edge', d: x.d, stroke: FLOW_COLOR[x.ring],
+        'marker-end': 'url(#ar-' + x.ring + ')' });
+      if (x.active) path.setAttribute('data-active', 'true');
+      svg.appendChild(path);
     } else {
       const ink = x.live ? (x.retry && !x.human ? 'r' : x.ring) : 'm';
       const col = FLOW_COLOR[ink];
-      svg.appendChild(flowSvgEl('path', { class: 'edge ' + (x.live ? 'live' : 'muted') + (x.retry ? ' retry' : ''),
-        d: x.d, stroke: col, 'marker-end': 'url(#ar-' + ink + ')' }));
+      const path = flowSvgEl('path', { class: 'edge ' + (x.live ? 'live' : 'muted') + (x.retry ? ' retry' : ''),
+        d: x.d, stroke: col, 'marker-end': 'url(#ar-' + ink + ')' });
+      if (x.active) path.setAttribute('data-active', 'true');
+      svg.appendChild(path);
     }
   }
   for (const x of drawn) {
-    if (!x.label) continue;
-    svg.appendChild(svgText('elab', x.mid[0], x.mid[1] + 4, x.label + (x.dur ? ' · ' + x.dur : '')));
+    const text = (x.label || '') + (x.dur ? ' · ' + x.dur : '');
+    if (text || x.active) svg.appendChild(svgText('elab', x.mid[0], x.mid[1] + 4, (x.active ? '▶ ' : '') + (text || '当前交接')));
   }
   for (const n of nodes) {
     const p = FLOW_POS[n.id];
     const isBox = n.id === 'exchange' || n.id === 'human';
     const hw = isBox ? p[2] : 100, hh = isBox ? p[3] : 32;
-    const g = flowSvgEl('g', { class: 'fnode s-' + n.cls + (n.done ? ' s-done' : ' s-none') + (n.isNext ? ' s-next' : ''),
+    const rs = n.ringState, mark = { current: '▶ 当前', done: '✓ 完成', next: '→ 下一步' }[rs];
+    const g = flowSvgEl('g', { class: 'fnode s-' + n.cls + (rs === 'done' ? ' s-done' : rs === 'idle' ? ' s-none' : ' s-' + rs),
       role: 'button', tabindex: '0', 'aria-pressed': String(n.id === flowNode), 'data-node': n.id,
-      'aria-label': n.label + '，' + (n.isNext ? '待接手，' : '') + n.state });
+      'data-ring-state': rs, 'aria-label': n.label + '，' + (mark ? mark.slice(2) + '，' : '') + n.state });
     const tt = flowSvgEl('title', {}); tt.textContent = n.label + ' · ' + n.state;
     g.appendChild(tt);
     g.appendChild(flowSvgEl('rect', { x: p[0] - hw, y: p[1] - hh, width: hw * 2, height: hh * 2, rx: '10' }));
@@ -992,23 +1113,48 @@ function renderFlow(d) {
       g.appendChild(svgText('lab', p[0], p[1] - 4, n.label));
       g.appendChild(svgText('st', p[0], p[1] + 16, n.disp));
     }
+    if (mark) {
+      const tag = flowSvgEl('text', { class: 'tag', x: p[0] - hw + 2, y: p[1] - hh - 6 });
+      tag.textContent = mark; g.appendChild(tag);
+    }
     g.addEventListener('click', () => selectFlowNode(n.id));
     g.addEventListener('keydown', ev => {
       if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); selectFlowNode(n.id); }
     });
     svg.appendChild(g);
   }
+  const now = dEl('div', null, 'flow-now');
+  if (live && ring.current) {
+    const owner = ownerZh(ring.role), when = fmt(ring.since), round = ring.attempt == null ? '尚未开始轮次' : '第 ' + ring.attempt + ' 轮';
+    const lines = ['▶ 当前 ' + (ring.current === 'H' ? '人工审核' : ring.current) + ' · ' + round,
+      '等待：' + ring.waiting_for, '责任方：' + owner, '自 ' + when + ' 起'];
+    const at = { V2: [955, 210], E2: [250, 210], E3: [472, 190], V3: [1072, 296], V4: [1050, 618], H: [600, 500] }[ring.current];
+    if (at) {
+      const call = flowSvgEl('g', { class: 'callout' });
+      call.appendChild(flowSvgEl('rect', { x: at[0] - 125, y: at[1], width: 250, height: 84, rx: 8 }));
+      lines.forEach((s, i) => call.appendChild(svgText(i ? 'st' : 'lab', at[0], at[1] + 19 + i * 19, s)));
+      svg.appendChild(call);
+    }
+    now.append(dEl('strong', lines[0]), dEl('span', ' · ' + lines.slice(1).join(' · ')));
+    if (!ring.terminal) now.appendChild(dEl('span', '', 'elapsed'));
+  } else now.textContent = !ring ? '' : !live ? '正在查看过去的轮次：不显示当前步骤' : '运行已结束：' + stateZh(run.state);
   const scroll = document.createElement('div'); scroll.className = 'flow-scroll';
   scroll.appendChild(svg);
   const hint = document.createElement('div'); hint.className = 'flow-hint';
   hint.textContent = '左右滑动查看完整图';
   const legend = document.createElement('div'); legend.className = 'flow-legend';
-  legend.textContent = '流动虚线 = 已记录交接（本轮） · 灰线 = 未记录 · 绿线 = 人工审核' +
+  legend.textContent = '▶ 当前 · ✓ 已完成 · → 下一步 · 粗虚线 = 当前交接 · 彩线 = 已记录交接（本轮） · 灰线 = 未记录 · 绿线 = 人工审核' +
     (humanNo ? ' · 橙虚线 = 人工驳回重试' : ' · 红虚线 = 失败重试');
   const detail = document.createElement('div'); detail.className = 'flow-detail';
   detail.setAttribute('aria-live', 'polite');
-  root.append(controls, hint, scroll, legend, detail);
+  const kept = oldDetail && oldDetail.dataset.view === run.id + ':' + A ? oldDetail : detail;
+  kept.dataset.view = run.id + ':' + A;
+  root.append(controls, now, hint, scroll, legend, kept);
+  // narrow screens: keep the reader's horizontal position, else bring the current node into view
+  if (left != null) scroll.scrollLeft = left;
+  else if (live && ring.current) scroll.scrollLeft = fp(nodeId(ring.current))[0] / 1200 * scroll.scrollWidth - scroll.clientWidth / 2;
   flowRoot = root; flowNodes = nodes;
+  updateElapsed();
   renderFlowDetail();
 }
 
@@ -1085,6 +1231,7 @@ function renderStatus(d) {
     : '审查补丁后在 Workbench 之外决定是否采纳（Workbench 内没有决定入口，补丁见「轮次记录」标签页）']);
   rows.push(['轮次', used + ' / ' + (max ?? '–')]);
   rows.push(['总耗时', (run.created != null && run.last_event_at != null) ? fmtDur(run.last_event_at - run.created) : '–']);
+  const historyOpen = !!box.querySelector('details[open]');
   box.textContent = '';
   const top = document.createElement('div'); top.className = 'status-sentence';
   const badge = document.createElement('span');
@@ -1100,7 +1247,13 @@ function renderStatus(d) {
     const v = document.createElement('span'); v.textContent = value;
     line.append(k, v); box.appendChild(line);
   }
-  for (const x of decisions) box.appendChild(decisionBox(x));
+  if (decisions.length) {
+    const history = document.createElement('details');
+    history.open = historyOpen;
+    history.appendChild(dEl('summary', '人工决定记录（' + decisions.length + ' 条）'));
+    for (const x of decisions) history.appendChild(decisionBox(x));
+    box.appendChild(history);
+  }
 }
 function appendInline(parent, s) {
   // A backtick code span is atomic (listed first): ** inside it is literal text, never bold.
@@ -1113,64 +1266,302 @@ function appendInline(parent, s) {
     } else parent.appendChild(document.createTextNode(part));
   }
 }
-function renderTask(text) {
-  const root = $('task'); root.textContent = '';
-  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
-  if (!lines.some(l => l.trim())) { root.textContent = '无任务记录'; root.classList.add('dim'); return; }
-  root.classList.remove('dim');
-  let ul = null;
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-    const bullet = /^\s*-\s+(.*)$/.exec(line), heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    if (bullet) {
-      if (!ul) { ul = document.createElement('ul'); root.appendChild(ul); }
-      const li = document.createElement('li'); appendInline(li, bullet[1]); ul.appendChild(li);
-      continue;
-    }
-    ul = null;
-    if (!line.trim()) continue;
-    if (heading) {
-      const h = document.createElement('h4'); appendInline(h, heading[2]); root.appendChild(h);
-    } else {
-      const p = document.createElement('p'); appendInline(p, line); root.appendChild(p);
-    }
+// ---- Markdown docs and code blocks: DOM built from the server's parse; the page parses nothing itself
+function mdInline(parent, nodes) {
+  for (const n of nodes || []) {
+    if (n.type === 'code') parent.appendChild(dEl('code', n.text));
+    else if (n.type === 'bold') { const b = dEl('strong'); mdInline(b, n.inline); parent.appendChild(b); }
+    else if (n.type === 'link') {
+      const a = dEl('a'); a.href = n.href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      mdInline(a, n.inline); parent.appendChild(a);
+    } else parent.appendChild(document.createTextNode(n.text));
   }
+}
+function mdBlocks(parent, blocks) {
+  for (const b of blocks || []) {
+    let el;
+    if (b.type === 'heading') { el = dEl('h' + Math.min(6, b.level + 2)); mdInline(el, b.inline); }
+    else if (b.type === 'paragraph') { el = dEl('p'); mdInline(el, b.inline); }
+    else if (b.type === 'list') {
+      el = dEl(b.ordered ? 'ol' : 'ul');
+      if (b.ordered) el.start = b.start;
+      for (const item of b.items) { const li = dEl('li'); mdBlocks(li, item.blocks); el.appendChild(li); }
+    } else if (b.type === 'quote') { el = dEl('blockquote'); mdBlocks(el, b.blocks); }
+    else if (b.type === 'code') el = codeBlock(b.text, b.lines, b.lang || 'text');
+    else if (b.type === 'table') {
+      el = dEl('div', null, 'table-wrap');
+      const t = dEl('table'), head = dEl('thead'), body = dEl('tbody');
+      const row = (into, cells, tag) => {
+        const tr = dEl('tr');
+        cells.forEach((c, i) => { const x = dEl(tag); if (b.align[i]) x.style.textAlign = b.align[i]; mdInline(x, c); tr.appendChild(x); });
+        into.appendChild(tr);
+      };
+      row(head, b.header, 'th');
+      for (const r of b.rows) row(body, r, 'td');
+      t.append(head, body); el.appendChild(t);
+    } else continue;
+    parent.appendChild(el);
+  }
+}
+// navigator.clipboard needs a secure context; over plain HTTP on a LAN, select a hidden textarea and copy that
+function copyText(text, btn) {
+  const say = ok => { btn.textContent = ok ? '已复制 ✓' : '复制失败'; setTimeout(() => { btn.textContent = '复制'; }, 1500); };
+  const bySelection = () => {
+    const ta = dEl('textarea', null, 'copybuf'); ta.value = text; document.body.appendChild(ta);
+    ta.focus({ preventScroll: true }); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.remove(); say(ok);
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(() => say(true), bySelection);
+  else bySelection();
+}
+// lines: [[category, fragment], ...] per line; line numbers are CSS counters, so they are never copied
+function codeBlock(text, lines, format) {
+  const box = dEl('div', null, 'codeblock'); box.setAttribute('data-format', format);
+  const bar = dEl('div', null, 'codebar');
+  const btn = dEl('button', '复制'); btn.type = 'button'; btn.setAttribute('data-copy', '');
+  btn.onclick = () => copyText(text, btn);
+  bar.append(dEl('span', format, 'dim mono'), btn);
+  const pre = dEl('pre', null, 'code');
+  for (const parts of lines || String(text).split('\n').map(l => [['plain', l]])) {
+    const first = parts[0] && parts[0][0];
+    const line = dEl('span', null, 'cl' + (first === 'add' || first === 'del' ? ' bg-' + first : ''));
+    for (const [cat, frag] of parts) line.appendChild(dEl('span', frag, 'hl-' + cat));
+    pre.appendChild(line);
+  }
+  box.appendChild(bar);
+  const count = pre.children.length;
+  if (count > 30) dFold(box, '代码共 ' + count + ' 行（点击展开 / 折叠）', pre);
+  else box.appendChild(pre);
+  return box;
+}
+const FIELD_ZH = { produce: '必须产出', done: '完成标准', strategy: 'V 测试策略', criteria: 'V 验收标准',
+  hypothesis: '假设', approach: '实现', verification: '自测', changes: '相对上一轮的改动', patch: '候选补丁',
+  evidence: '测试证据', output: '公开测试输出（末尾）', summary: 'V 公开摘要', feedback: '公开反馈',
+  reason: '裁决原因（已揭示）', human_reply: '人的原话', body: '正文' };
+function itemTitle(id) {
+  const p = id.split(':'), last = p[p.length - 1], rest = p.slice(2).join(':');
+  if (p[0] === 'task') return null;
+  if (p[0] === 'contract') return FIELD_ZH[last];
+  if (id === 'acceptance:pass_rule') return '通过规则';
+  if (p[0] === 'acceptance') return p[1] === 'plan' ? FIELD_ZH[last]
+    : (p[1] === 'private' ? '私有验收（已揭示）' : '公开验收') + (rest ? ' · ' + rest : '');
+  if (p[0] === 'chat') return '消息 #' + last;
+  if (p[0] === 'ticket') return null;
+  if (p[2] === 'plan') return 'E 方案 · ' + (FIELD_ZH[last] || last);
+  if (rest === 'decision:reason') return '人工决定原因';
+  return FIELD_ZH[last] || rest;
+}
+function itemEl(it) {
+  const box = dEl('div', null, 'item'); box.setAttribute('data-item', it.id); box.dataset.sha = it.sha256;
+  let title = itemTitle(it.id);
+  const chat = it.id.startsWith('chat:') && flowData && (flowData.chat || []).find(m => 'chat:' + m.seq === it.id);
+  if (chat) title = '[' + flowHM(chat.at) + '] ' + chat.from;
+  if (title) box.appendChild(dEl('h4', title));
+  if (it.truncated) box.appendChild(dEl('div', '内容过长，已截断', 'dim'));
+  if (it.format !== 'markdown') box.appendChild(codeBlock(it.text, it.lines, it.format));
+  else if (it.doc.fallback) {
+    box.appendChild(dEl('div', it.doc.fallback === 'too_large' ? '内容过大，按纯文本显示' : 'Markdown 解析失败，按纯文本显示', 'dim'));
+    box.appendChild(codeBlock(it.text, null, 'text'));
+  } else { const md = dEl('div', null, 'md'); mdBlocks(md, it.doc.blocks); box.appendChild(md); }
+  return box;
+}
+// Keyed redraw: an element whose key and signature are unchanged stays where it is (folds and scroll survive).
+function keyed(host, list, keyOf, sigOf, make, empty) {
+  if (!list.length) {
+    const text = empty || '';
+    if (host.children.length || host.textContent !== text) host.textContent = text;
+    return;
+  }
+  const old = new Map();
+  for (const n of [...host.childNodes]) {
+    if (n.dataset && n.dataset.key != null) old.set(n.dataset.key, n); else n.remove();
+  }
+  let at = host.firstChild;
+  for (const x of list) {
+    const key = String(keyOf(x)), sig = String(sigOf(x));
+    let el = old.get(key);
+    old.delete(key);
+    if (!el || el.dataset.sig !== sig) {
+      const fresh = make(x); fresh.dataset.key = key; fresh.dataset.sig = sig;
+      if (el) { if (el === at) at = fresh; el.replaceWith(fresh); }
+      el = fresh;
+    }
+    if (el === at) at = el.nextSibling; else host.insertBefore(el, at);
+  }
+  for (const el of old.values()) el.remove();
+}
+function itemsInto(host, items, empty) {
+  // a chat title needs the message's sender from the run detail: redraw once that has arrived
+  const known = it => it.id.startsWith('chat:') && ((flowData && flowData.chat) || []).some(m => 'chat:' + m.seq === it.id);
+  keyed(host, items, it => it.id, it => it.sha256 + it.format + it.truncated + known(it), itemEl, empty);
 }
 
 function renderWorkflow(d) {
   renderStatus(d);
-  renderTask(d.run && d.run.task);
   renderFlow(d);
-  const a = d.acceptance, root = $('acceptance'); root.textContent = '';
-  function detail(parent, label, value) {
-    if (value == null || value === '') return;
-    const el = document.createElement('details'), title = document.createElement('summary'), pre = document.createElement('pre');
-    title.textContent = label; pre.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
-    el.append(title, pre); parent.appendChild(el);
+}
+// one section per attempt: a small meta part (runner, verdict, human decision) and that attempt's content items
+function renderAttempts(d, items) {
+  const nums = [...new Set([...(d.candidates || []).map(c => c.attempt), ...items.map(it => it.attempt)]
+    .filter(x => x != null))].sort((a, b) => a - b);
+  keyed($('attempts'), nums, n => n, () => '', n => {
+    const s = dEl('section');
+    s.append(dEl('h3', '第 ' + n + ' 轮'), dEl('div'), dEl('div'));
+    return s;
+  }, '尚无候选记录');
+  for (const n of nums) {
+    const [, meta, host] = $('attempts').querySelector('section[data-key="' + Number(n) + '"]').children;
+    const c = (d.candidates || []).find(x => x.attempt === n);
+    const e = (d.evidence || []).find(x => x.attempt === n);
+    const v = (d.verdicts || []).find(x => x.attempt === n);
+    const decisions = (d.decisions || []).filter(x => x.attempt === n);
+    const line = (c ? '候选事件 #' + c.seq + ' · ' : '') + 'Runner：' + (e ? suiteSummary(e) : '尚无证据') +
+      ' · V：' + (v ? v.verdict : '尚无裁决');
+    const sig = line + JSON.stringify(decisions);
+    if (meta.dataset.sig !== sig) {
+      meta.dataset.sig = sig; meta.textContent = '';
+      meta.append(dEl('p', line), ...decisions.map(decisionBox));
+    }
+    itemsInto(host, items.filter(it => it.attempt === n));
   }
-  if (a) {
-    const p = a.plan || {};
-    detail(root, 'V 测试策略', p.strategy); detail(root, 'V 验收标准', p.criteria);
-    detail(root, '通过规则', a.pass_rule || (a.public || {}).pass_rule);
-    const files = (a.public || {}).files;
-    if (files) for (const [name, text] of Object.entries(files)) detail(root, '公开测试 · ' + name, text);
-    if (d.reveal && a.private) detail(root, '私有验收（已揭示）', a.private);
-    if (!root.children.length) root.textContent = '无公开验收记录';
-  } else root.textContent = '尚未冻结验收';
-  const list = $('attempts'); list.textContent = '';
-  for (const c of d.candidates || []) {
-    const section = document.createElement('section');
-    const title = document.createElement('h3'); title.textContent = '第 ' + (c.attempt ?? '–') + ' 轮 · 事件 #' + c.seq; section.appendChild(title);
-    detail(section, 'E 方案', (c.plan || {}).approach);
-    detail(section, '候选补丁', c.patch);
-    const e = (d.evidence || []).find(x => x.attempt === c.attempt);
-    const v = (d.verdicts || []).find(x => x.attempt === c.attempt);
-    const status = document.createElement('p');
-    status.textContent = 'Runner：' + (e ? suiteSummary(e) : '尚无证据') + ' · V：' + (v ? v.verdict : '尚无裁决');
-    section.appendChild(status); if (v && v.reason) detail(section, 'V 裁决原因（已揭示）', v.reason); list.appendChild(section);
-    for (const x of (d.decisions || []).filter(y => y.attempt === c.attempt)) section.appendChild(decisionBox(x));
+}
+function renderContent() {
+  if (!contentItems) return;
+  const of = p => contentItems.filter(it => it.id.startsWith(p));
+  itemsInto($('task'), of('task'), '无任务记录');
+  itemsInto($('acceptance'), of('acceptance:'), '尚未冻结验收');
+  itemsInto($('chat'), of('chat:'), '暂无消息');
+  if (flowData) renderAttempts(flowData, of('attempt:'));
+  for (const host of $('board-shared').querySelectorAll('[data-host]'))
+    itemsInto(host, contentById.has(host.dataset.host) ? [contentById.get(host.dataset.host)] : []);
+  renderFlowDetail();
+}
+
+// ---- task list, key nodes, state records and shared area (secondary views, kept simple)
+// rebuild a block only when its signature changes; open folds are carried over
+function redraw(host, key, sig, build) {
+  if (drawnSig.get(key) === sig && host.firstChild) return;
+  drawnSig.set(key, sig);
+  const open = [...host.querySelectorAll('details')].map(x => x.open), top = host.scrollTop;
+  host.textContent = '';
+  build();
+  host.querySelectorAll('details').forEach((x, i) => { if (open[i] != null) x.open = open[i]; });
+  host.scrollTop = top;
+}
+function renderTasks(d) {
+  const root = $('board-tasks'), list = d.tasks || [];
+  const sig = x => JSON.stringify([{ ...x, elapsed_s: null }, x.id === sel]);
+  keyed(root, list, x => x.id, sig, x => {
+    const b = dEl('button', null, 'task-row'); b.type = 'button';
+    b.setAttribute('data-run', x.id); b.setAttribute('data-state', x.state);
+    if (x.id === sel) b.setAttribute('aria-current', 'true');
+    const t = x.tickets || {};
+    b.append(dEl('strong', (x.id === sel ? '● ' : '') + (x.title || x.id)), dEl('span', x.state_label, 'badge state ' + x.state),
+      dEl('span', '责任方 ' + ownerZh(x.owner), 'dim'), dEl('span', '', 'dim elapsed'),
+      dEl('span', '问题单 待处理 ' + t.open + ' · 处理中 ' + t.in_progress + ' · 已解决 ' + t.resolved + ' · 已关闭 ' + t.closed +
+        (x.hidden_v_only ? ' · v_only ' + x.hidden_v_only : ''), 'dim'));
+    b.onclick = () => {
+      const pick = () => { $('runsel').value = x.id; selectRun(x.id); };
+      if ([...$('runsel').options].some(o => o.value === x.id)) pick(); else loadRuns().then(pick, e => toast(e.message));
+    };
+    return b;
+  }, '暂无任务');
+  for (const x of list) {
+    const el = root.querySelector('[data-run="' + CSS.escape(x.id) + '"] .elapsed');
+    if (el) el.textContent = x.elapsed_s == null ? '已结束' : '已等待 ' + fmtDur(x.elapsed_s);
   }
-  if (!list.children.length) list.textContent = '尚无候选记录';
+}
+const STATUS_MARK = { done: '✓ 完成', active: '▶ 进行中', pending: '○ 未开始' };
+function renderBoard(d) {
+  boardData = d;
+  flowRing = { run: d.run.id, ring: d.ring, now: d.now };
+  if (flowData) renderFlow(flowData);
+  updateElapsed();
+  const nodes = d.nodes || [], nb = $('board-nodes');
+  redraw(nb, 'nodes', JSON.stringify(nodes.map(n => [n.key, n.attempt, n.status, n.at, n.result])), () => {
+    nb.appendChild(dEl('h2', '关键节点'));
+    const ol = dEl('ol', null, 'nodes');
+    for (const n of nodes) {
+      const li = dEl('li', null, 'n-' + n.status);
+      li.setAttribute('data-step', n.key); li.setAttribute('data-status', n.status);
+      li.append(dEl('strong', STATUS_MARK[n.status] + ' · ' + n.label), dEl('span', ' ' + [
+        n.attempt != null ? '第 ' + n.attempt + ' 轮' : null, ownerZh(n.owner), n.at != null ? fmt(n.at) : null,
+        n.result ? (EVENT_ZH[n.result] || n.result) : null,
+        n.status === 'done' && n.duration_s != null ? '耗时 ' + fmtDur(n.duration_s) : null].filter(Boolean).join(' · '), 'dim'),
+        dEl('span', '', 'dim elapsed'));
+      ol.appendChild(li);
+    }
+    nb.appendChild(ol);
+  });
+  nb.querySelectorAll('li').forEach((li, i) => {
+    const n = nodes[i];
+    if (n && n.status === 'active' && n.duration_s != null) li.querySelector('.elapsed').textContent = ' · 已等待 ' + fmtDur(n.duration_s);
+  });
+  const sb = $('board-states'), states = d.states || [], edges = d.edges || [], trans = d.transitions || [];
+  const name = id => (states.find(s => s.id === id) || {}).label || stateZh(id);
+  redraw(sb, 'states', JSON.stringify([states.map(s => [s.id, s.visits, s.current, s.last_at]), edges, trans]), () => {
+    const table = (head, rows, attrs) => {
+      const t = dTable(head, rows);
+      t.querySelectorAll('tbody tr').forEach((tr, i) => { for (const [k, v] of attrs(i)) tr.setAttribute(k, v); });
+      return t;
+    };
+    sb.append(dEl('h2', '状态记录'),
+      table(['状态', '责任方', '进入次数', '首次进入', '最近进入', '累计停留'],
+        states.map(s => [(s.current ? '▶ 当前 · ' : s.visits ? '✓ ' : '') + s.label + (s.terminal ? '（终态）' : ''),
+          ownerZh(s.owner), s.visits, fmt(s.first_at), fmt(s.last_at), s.terminal ? '–' : fmtDur(s.total_s)]),
+        i => [['data-state', states[i].id]]));
+    sb.appendChild(dEl('h4', '实际切换'));
+    sb.appendChild(dTable(['序号', '切换', '操作方', '轮次', '时间', '在前一状态耗时'],
+      trans.map(t => [t.seq, (t.from ? name(t.from) : '（开始）') + ' → ' + name(t.to), ownerZh(t.actor), t.attempt ?? '–',
+        fmt(t.at), t.after_s == null ? '–' : fmtDur(t.after_s)])));
+    dFold(sb, '状态关系（全部可能的切换）', table(['从', '到', '操作方', '发生次数', '最近一次'],
+      edges.map(e => [name(e.from), name(e.to), ownerZh(e.actor), e.count, fmt(e.last_at)]),
+      i => [['data-from', edges[i].from], ['data-to', edges[i].to]]));
+  });
+  // total_s of the current state grows every poll
+  for (const s of states) {
+    const tr = sb.querySelector('tr[data-state="' + s.id + '"]');
+    if (tr && !s.terminal) tr.lastChild.textContent = fmtDur(s.total_s);
+  }
+}
+const TICKET_ZH = { open: '待处理', in_progress: '处理中', resolved: '已解决', closed: '已关闭' };
+function ticketEl(t) {
+  const card = dEl('div', null, 'card ticket'); card.setAttribute('data-ticket-id', t.id);
+  card.append(dEl('h3', t.title), dEl('div', ['状态 ' + (TICKET_ZH[t.status] || t.status), '归属环 ' + t.owner,
+    '严重程度 ' + t.severity, '来源 ' + t.source, t.visibility, t.attempt != null ? '第 ' + t.attempt + ' 轮' : null, t.id]
+    .filter(Boolean).join(' · '), 'dim'));
+  const body = dEl('div'); body.dataset.host = 'ticket:' + t.id + ':body'; card.appendChild(body);
+  const hist = dEl('div');
+  (t.history || []).forEach((h, i) => {
+    hist.appendChild(dEl('div', [fmt(h.at), h.actor, h.op, TICKET_ZH[h.status] || h.status].join(' · '), 'dim'));
+    const note = dEl('div'); note.dataset.host = 'ticket:' + t.id + ':note:' + i; hist.appendChild(note);
+  });
+  dFold(card, '历史（' + (t.history || []).length + ' 条）', hist, true);
+  return card;
+}
+function renderShared(d) {
+  sharedData = d;
+  const root = $('board-shared');
+  if (!root.firstChild) root.append(dEl('div'), dEl('div'), dEl('div'));
+  const [head, tickets, rest] = root.children, c = d.ticket_counts || {};
+  head.textContent = '问题单：' + Object.keys(TICKET_ZH).map(k => TICKET_ZH[k] + ' ' + (c[k] || 0)).join(' · ') +
+    (d.reveal ? '（含 v_only）' : ' · 隐藏的 v_only：' + d.hidden_v_only);
+  keyed(tickets, d.tickets || [], t => t.id, t => JSON.stringify(t), ticketEl, '暂无可见问题单');
+  redraw(rest, 'shared', JSON.stringify([d.experiments, d.task]), () => {
+    rest.appendChild(dEl('h4', '实验记录'));
+    const ex = d.experiments || [];
+    rest.appendChild(ex.length ? dTable(['轮次', '假设 / 实现', '改动', '证据', '判定', '人工决定'], ex.map(x => [x.attempt,
+      x.plan ? [x.plan.hypothesis, x.plan.approach].filter(Boolean).join(' / ') : '–',
+      x.change ? (x.change.paths || []).join('、') + ' · ' + flowKb(x.change.bytes) : '–',
+      x.evidence ? x.evidence.status : '–', x.verdict ? x.verdict.verdict : '–',
+      x.decision ? (EVENT_ZH[x.decision.outcome] || x.decision.outcome) : '–'])) : dEl('p', '暂无实验记录', 'dim'));
+    rest.appendChild(dEl('h4', '任务记录历史'));
+    rest.appendChild(dTable(['序号', '事件', '操作方', '时间'],
+      ((d.task || {}).history || []).map(h => [h.seq, EVENT_ZH[h.kind] || h.kind, ownerZh(h.actor), fmt(h.at)])));
+  });
+  renderContent();
 }
 
 function renderDetail(d) {
@@ -1191,29 +1582,46 @@ function showLogin() {
 function clearPrivate() {
   viewGen++;
   flowData = null; flowNodes = null; flowCtx = null; flowSignature = '';
+  flowRing = null; detailKey = ''; boardData = null; sharedData = null; contentItems = null; contentById.clear(); drawnSig.clear();
   // Leaf render targets only. Never list a wrapper (#detail, #app): clearing it deletes the static render targets for good.
-  for (const id of ['status', 'task', 'flow', 'acceptance', 'attempts', 'lanes', 'timeline']) {
+  for (const id of ['status', 'task', 'flow', 'acceptance', 'attempts', 'lanes', 'timeline', 'chat',
+    'board-tasks', 'board-nodes', 'board-states', 'board-shared']) {
     const el = $(id);
     if (!el) { console.error('clearPrivate: render target #' + id + ' is missing from the markup'); continue; }
     el.textContent = '';
   }
 }
 
+// one guarded request: renders only if the view (run, reveal, login) is still the one that asked
+function load(path, render) {
+  const gen = viewGen, want = sel, asked = reveal;
+  const stale = () => gen !== viewGen || want !== sel || asked !== reveal;
+  api(path).then(d => { if (!stale()) render(d); }).catch(err => {
+    if (stale()) return;
+    const m = String(err.message || err);
+    if (m.includes('no such run')) shown($('notfound'), true); else toast(m);
+  });
+}
 function pollOnce() {
   shown($('notfound'), false);
   if (!sel) return;
-  const gen = viewGen, want = sel, asked = reveal;  // a response renders only if the view is still this one
-  api('/ui/runs/' + encodeURIComponent(sel) + (reveal ? '?reveal=1' : ''))
-    .then(d => {
-      if (gen !== viewGen || want !== sel || asked !== reveal) return;  // stale: run switched, reveal changed or logout
-      renderHeader(d.run); renderLark(d.lark); renderDetail(d); clearErr();
-    })
-    .catch(err => {
-      if (gen !== viewGen || want !== sel) return;
-      const m = String(err.message || err);
-      if (m.includes('no such run')) { shown($('notfound'), true); }
-      else { toast(m); }
-    });
+  const base = '/ui/runs/' + encodeURIComponent(sel), q = reveal ? '?reveal=1' : '';
+  load(base + q, d => {
+    renderHeader(d.run); renderLark(d.lark); clearErr();
+    // per-role idle seconds and lark counts change on every poll: they are not part of the change check
+    const key = JSON.stringify({ ...d, roles: null, lark: null });
+    if (key === detailKey) return;
+    detailKey = key; renderDetail(d); renderContent();
+  });
+  load('/ui/tasks', renderTasks);
+  load(base + '/board', renderBoard);
+  load(base + '/shared' + q, renderShared);
+  load(base + '/content' + q, d => {
+    contentItems = d.items || [];
+    contentById.clear();
+    for (const it of contentItems) contentById.set(it.id, it);
+    renderContent();
+  });
 }
 
 function start() {
