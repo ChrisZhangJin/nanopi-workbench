@@ -1060,12 +1060,11 @@ class Ledger:
                                        "public": {k: pub.get(k) for k in ("exit_code", "run", "failures", "errors")},
                                        "holdout": self._suite_for_e("holdout", suites.get("holdout"))}
             elif kind in ("verdict_fail", "awaiting_decision"):
-                # for_e holds the validated public summary (workflow runs); without a workflow V may give one at the
-                # top level, unvalidated, so only a string is used. V's reasons are never read here.
+                # Only the public summary that E already gets (for_e, workflow runs). V's top-level payload, including a
+                # summary it may carry in a run without a workflow, is never forwarded to E and is not read here.
                 for_e = p.get("for_e") if isinstance(p.get("for_e"), dict) else {}
-                summary = for_e.get("summary", p.get("summary"))
                 out[-1]["verdict"] = {"seq": seq, "verdict": p.get("verdict"),
-                                      "summary": summary if isinstance(summary, str) else None}
+                                      "summary": for_e.get("summary")}
             elif kind in DECISION_EVENTS:
                 out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", "")}
         return out
