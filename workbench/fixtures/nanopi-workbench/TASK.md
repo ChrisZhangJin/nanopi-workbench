@@ -1,196 +1,147 @@
-# 任务（第 4 轮）：条件采纳与人工审核
+# 任务（第 5 轮）：经验积累与跨运行继承
 
 ## 背景
 
-现在每个候选都停在 `awaiting_decision`：开启 `human_gate="v_relay"` 的运行由人决定、V 转述；未开启的到此终止。本轮让**可信创建者**可以在建运行时冻结一份条件采纳策略，低风险且证据齐全时由服务端记录采纳；其余一律交给人。同时支持人暂缓、恢复、要求补充验证，并能只读审计。
+每次运行用独立的新账本（`resident_setup.py` 建 `ROOT/ledger.sqlite`），问题单和教训随运行结束而丢在旧账本里。本轮打通一条由人把关的路径：
 
-**本轮（R4）自身仍由人决定**：本次运行不带策略，实现中的任何默认值都不得使它被自动采纳。
+旧运行结束 → V5 复盘 → 人导出交接包并审阅 → 人确认后带入新运行 → E1 在提方案前读取。
 
-「采纳」只是账本里的决定。任何路径都**永不自动应用、合并、提交或推送**。
+代理永远不直接读旧账本。不带交接包时，行为与现在完全一样。审批规则（`human_gate`、`adopt_policy`、判定检查）一律不改。
 
-相关现有代码：`workbench.py` 的 `Ledger.create`、`transition`、`_decide`；`wb`；`runner_code.evaluate`、`verdict`。
+相关现有代码：`workbench.py` 的 `Ledger.create`、`next`、`_check_plan_ready`、`_visible_tickets`、`_mask_tickets`、`_reader`、`holdout_leak`；`wb`；`resident_setup.py`；`wb-start.sh`。
 
 ## 要求
 
-### 1. 默认行为与兼容
+### 1. V5 结构化复盘
 
-- `Ledger.create(…, human_gate=None, adopt_policy=None)`；`POST /runs` 接受同名字段。缺省或 `null` 即人工模式。
-- 人工模式下，不带 `human_gate` 和带 `v_relay` 的运行行为不变：状态、事件字段、`/next`、看板既有接口的键和取值都不变。新增的暂缓、补充验证只在人实际使用后才出现。
-- 旧账本打开后自动补 `runs.adopt_policy TEXT`（`NULL`），旧运行一律人工。
-
-### 2. 策略（创建时冻结）
+`POST /retrospective`，请求 `{"lessons": […], "key": K}`；命令 `wb retro --json '{"lessons":[…]}' --key K`。
 
 ```json
-{"mode": "conditional",
- "allow": ["workbench/README.md", "workbench/docs/"],
- "regression": ["workbench/test_dashboard.py"],
- "manual_checks": []}
+{"lessons": [{"kind": "test_gap", "attempt": 1, "text": "列表解析缺少嵌套缩进的用例"}]}
 ```
 
-- 键固定为以上四个；`manual_checks` 可省略（视为 `[]`），其余必填。
-- `allow`：非空；每项是仓库相对的文件路径，或以 `/` 结尾的目录前缀；不支持通配符、绝对路径和 `..`。
-- `regression`：非空；每项是基线快照中存在的 `test_*.py`，且位于 fixture 的某个 `python_path` 目录下。
-- `manual_checks`：字符串数组（最多 20 项，每项最多 200 字节）。非空表示永远需要人。
-- 只允许 `kind="code"`、`workflow="flywheel-v2"`、`human_gate="v_relay"` 的运行。
-- 保存规范化结果（数组去重排序）及其 `sha256`（`json.dumps(sort_keys=True, ensure_ascii=False)` 的 UTF-8 哈希）。没有任何接口可以事后修改。
-- 只有管理员 token 能设置。`resident_setup.py` 增加 `--adopt-policy <文件>`。不得从 `fixture.json`、任务正文、环境变量或任何角色 token 的请求读取策略。
-- 条件运行中，任何角色提交的 transition payload 含顶层键 `adopt_policy` 或 `policy` 时拒绝（人工运行照旧，且这两个键不起任何作用）。E、V 没有开启、放宽或覆盖策略的途径。
-- V 可以在 `verdict` payload 中附 `manual_checks`（同上限制）要求人工核对；只能收紧。
+- 只有 V。运行须已结束：`adopted`、`rejected`，或无 `human_gate` 的 `awaiting_decision`。
+- `lessons` 1 到 10 条，键恰为 `kind`、`attempt`、`text`。`kind` 为 `pitfall`、`practice`、`test_gap`；`text` 非空、不超过 500 个 UTF-8 字节；`attempt` 是有 `evidence_ready` 的轮次。
+- 服务端为每条补上该轮的 `evidence_seq` 和 `verdict`（`pass`/`fail`/`null`），调用者不能指定。
+- `text` 照抄 holdout（`holdout_leak`）时拒绝。
+- 每个运行只能提交一次。存入新表 `retrospectives`，禁止更新和删除。**不写 `events`**（否则会被当成状态切换）。同一 `key` 重放返回原结果。
+- 返回 `{"ok": true, "lessons": 条数}`。复盘是可选的；不新增工作项。`skill/workbench/SKILL.md` 写明 V 在运行结束后执行。
 
-受保护路径（服务端常量 `PROTECTED_PATHS`，优先于 `allow`）：
+### 2. 导出（人在宿主机上执行）
+
+新文件 `workbench/handoff.py`（纯标准库）：
 
 ```
-workbench/workbench.py  workbench/codetask.py  workbench/runner_code.py  workbench/worker.py
-workbench/resident_setup.py  workbench/wb  workbench/wb-start.sh  workbench/dashboard.html
-workbench/nanopi_e.py  workbench/nanopi_pull.py  workbench/nanopi_roles.py
-workbench/workflow/  workbench/runner_image/  workbench/fixtures/  workbench/skill/
-workbench/testdata/  workbench/tests_ui/
+python3 -B workbench/handoff.py export --source <账本路径>:<run_id> [--source …] [--exclude <条目id> …] --out bundle.json
 ```
 
-另外，`workbench/` 顶层的所有 `*.py`（在服务端导入路径上，含新增文件，如 `render.py`）、任何测试路径（`codetask._is_test_path`）和任意目录下的 `conftest.py`、`.gitignore` 也受保护。`allow` 中任一项等于、位于或包含受保护路径时，创建失败（所以 `workbench/` 不能写进 `allow`）。
+- 以 SQLite 只读方式打开，不得用 `Ledger`（它会迁移表结构）；源账本内容不变。缺 `retrospectives` 表或 `experience` 列的旧账本视为空。
+- 运行须已结束（同第 1 节）。
+- 输出文件权限 600，已存在则拒绝。内容恰为 `json.dumps(…, ensure_ascii=False, indent=2, sort_keys=True)` 加换行。
+- stdout 只打印 `{"sha256": 文件哈希, "lessons": n, "issues": m}`。
 
-### 3. 回归证据
-
-- 条件模式下冻结验收时，服务端在基线上收集 `regression` 的测试数并记入公开验收（`regression: {files, collected}`）。收集失败或为 0 时同现有规则拒绝冻结；没有 docker 时同现有规则记为静态模式，静态模式永远不能自动采纳。
-- Runner 对条件运行多跑一个套件 `regression`：在打过补丁的仓库中、与其他套件相同的隔离设置下执行 `python -m unittest <模块名…>`。Runner 应提交 `public`、`holdout`、`regression` 三个套件。条件运行的 `evidence_ready.suites` 缺任一套件时仍接收，判定时按对应失败码交给人；多余的套件名照现有规则拒绝。人工运行仍恰为前两个。
-- `runner_code.verdict` 的规则不变（所有套件都须通过）。E 看到的 `regression` 与 `public` 同等过滤。
-
-### 4. 判定时的检查
-
-条件运行收到 `verdict` 且将进入 `awaiting_decision` 时，服务端在**同一事务**内独立检查，不信任 V 的结论。结果写在 `awaiting_decision` 事件的 `policy` 键：`{"sha256", "outcome": "adopted" 或 "manual", "checks": [失败码…]}`，只由服务端生成。全部通过（`checks` 为空）才采纳；列出所有失败项，按下表顺序：
-
-| 失败码 | 条件 |
-|---|---|
-| `verdict_not_pass` | V 的 `verdict` 不是 `pass` |
-| `evidence_mismatch` | 最新证据不是当前候选之后由 runner 提交的，或 `candidate_sha256`、`attempt`、`base_sha256`、`acceptance_sha256.public/holdout` 任一与当前值不同 |
-| `evidence_not_ok` | 证据 `status` 不是 `ok`，或发现阶段不是 `docker` |
-| `public_failed` / `holdout_failed` | 该套件缺失、`status` 非 `ok`、`exit_code`/`failures`/`errors` 非 0、`run` 为 0 或不等于冻结的 `collected` |
-| `regression_missing` / `regression_failed` | 没有 `regression` 套件 / 同上判定不通过 |
-| `skipped_tests` | 任一套件 `skipped` 非 0 或缺失 |
-| `timed_out` | 任一套件超时或缺少 `timed_out` |
-| `open_severe_issue` | 本运行有 `severity` 为 `high` 或 `critical` 且状态不是 `closed` 的问题单（含 `v_only`） |
-| `protected_path` | 补丁触及受保护路径（改名、复制的两端都算） |
-| `path_not_allowed` | 任一触及路径不在 `allow` 内 |
-| `unsafe_change` | 删除、改名、复制、模式变化或新增可执行文件 |
-| `manual_check_required` | 策略或本次 `verdict` 的 `manual_checks` 非空 |
-| `prior_human_action` | 本运行此前已有任何 `human_decision` 产生的事件 |
-| `policy_error` | 检查中缺字段、类型错误或抛异常（不得返回 500，不得采纳） |
-
-- 路径由服务端从补丁重新解析，不用证据或调用者给出的列表。
-- `fail` 且还有候选次数时照常进入 `verdict_fail`，不做检查。
-
-### 5. 状态切换
-
-自动采纳：在同一事务内先写 `awaiting_decision` 事件（actor `V`），再写 `adopted` 事件（actor `policy`），运行状态为 `adopted`，`transition` 返回 `"state": "adopted"`。任一步失败整体回滚；同一 `key` 重放返回原结果，不产生第二次采纳。
-
-`adopted` 的 payload 固定为：
+交接包只有下列键（白名单投影）：
 
 ```json
-{"decision": "adopt", "decided_by": "policy", "policy_sha256": "…", "candidate_sha256": "…",
- "attempt": 1, "evidence_seq": 5, "label": "策略自动记录的采纳（无人审核；未应用、未合并、未推送）"}
+{"format": "wb-experience/1",
+ "sources": [{"run_id": "ab12cd34ef56", "base_commit": "f310675…", "outcome": "adopted", "attempts": 2}],
+ "lessons": [{"id": "9f2c01d4a7b3e856", "source_run": "ab12cd34ef56", "kind": "test_gap", "attempt": 1,
+              "evidence_seq": 5, "verdict": "fail", "text": "列表解析缺少嵌套缩进的用例"}],
+ "issues": [{"id": "0a1b2c3d4e5f", "source_run": "ab12cd34ef56", "author": "V", "owner": "E",
+             "severity": "medium", "status": "open", "title": "窄屏首屏看不到双轮图", "body": "……"}]}
 ```
 
-- 不得含 `human_reply`、`relayed_by`、`human_verified`，任何界面不得写成人或 V 的决定。`/records/experiments` 中该决定多一个 `"decided_by": "policy"`。
-- 自动采纳不建 V 的决定工作项，不写 `handoff_outbox`。
-- 结果为 `manual` 时与今天完全一样：进入 `awaiting_decision`，建工作项和通知。之后**不会**再自动评估。
+- 类型：`run_id`、`source_run`、问题单 `id` 为 12 位小写十六进制，教训 `id` 为 16 位；`base_commit` 为字符串或 `null`；`outcome` 为运行的终止状态；`attempts`、`attempt`、`evidence_seq` 为正整数；`author` 是问题单的 `created_by`（`E`、`V` 或 `human`）；`owner`、`severity`、`status`、标题和正文长度沿用问题单规则。所有键都必填。
+- `lessons`：本运行的复盘，加上本运行导入过的教训（保留原 `id`、`source_run`，使经验可跨多轮积累）。新教训的 `id` 是 `sha256(source_run + "\n" + kind + "\n" + text)` 的前 16 位十六进制。
+- `issues`：状态不是 `closed` 的 `shared` 问题单。导入来的问题单沿用原 `source_run` 和原 `id`。
+- 不导出：`v_only` 问题单及其任何字段或数量、问题单历史与备注、任务正文、方案、补丁、测试输出、判定摘要与 `reasons`、人的原话、策略、任何 token。
+- 多个 `--source` 按给出顺序合并：教训按 `id` 去重；问题单按 `(source_run, id)` 去重，后者覆盖前者；任一来源中已 `closed` 的同一问题单从结果中删除。
+- 安全检查（在 `--exclude` 之后）：教训和非 E 创建的问题单文字照抄来源运行的 holdout，或任一文字含来源账本中任一 token 时，整个导出失败，错误中给出条目 id，不给出命中的内容。E 写的文字不做 holdout 检查（与现有规则一致，避免借此探测）。
+- 上限：教训 20 条、问题单 20 张、文件 32768 字节。超出时失败，由人用 `--exclude`（教训 id 或问题单 id）取舍，不自动截断。
 
-人工路径仍用 `human_decision`（只有 `v_relay` 运行的 V，`wb submit human_decision`）。payload 允许 `decision`、`reason`、`human_reply`、`candidate_sha256`，`supplement` 时另允许 `mode`。`human_reply` 一律是人的原话。
+### 3. 确认并导入
 
-| 当前状态 | `decision` | 事件 | 新状态 |
-|---|---|---|---|
-| `awaiting_decision` | `adopt` / `reject` | 同现有 | 同现有 |
-| `awaiting_decision` | `defer`（`reason` 必填） | `decision_deferred` | `decision_deferred` |
-| `decision_deferred` | `resume` | `decision_resumed` | `awaiting_decision` |
-| `awaiting_decision` | `supplement`，`mode="rerun"` | `supplement_requested` | `supplement_running` |
-| `awaiting_decision` | `supplement`，`mode="note"`（`reason` 必填，为人工核对结果） | `supplement_ready` | `awaiting_decision` |
-| `decision_deferred`、`supplement_running` | `reject` | 同现有 | `decision_rejected` 或 `rejected` |
-| `supplement_running` | 由 runner 提交 `supplement_evidence` | `supplement_ready` | `awaiting_decision` |
+```
+resident_setup.py … --import-experience bundle.json --import-sha256 <64 位十六进制>
+WB_EXPERIENCE=bundle.json WB_EXPERIENCE_SHA256=<哈希> ./wb-start.sh <任务名>
+```
 
-- 这些动作都不改变 `candidates`，不需要新候选，也不需要 E 做任何事。暂缓没有期限。
-- `decision_deferred` 时给 V 留一个同名工作项（保留到恢复或驳回）；`wb next` 带现有的 `decision` 摘要。V 结束回合，等人开口，不得自行恢复。`decision_resumed` 和 `supplement_ready` 后建新的 `awaiting_decision` 工作项。进入下一状态时关闭上一个工作项。
-- `supplement_running` 给 runner 一个 `supplement_requested` 工作项。`supplement_evidence` 是新 transition（仅 runner），payload 与 `evidence_ready` 同结构，用冻结的验收对同一候选重跑；脚本 runner（`worker.py`）须能处理。每个候选最多 3 次 `rerun`。
-- `note` 型和 `rerun` 型结果都记在 `supplement_ready`（`mode` 区分）。`note` 不算测试证据。
-- 补充验证不改写原证据和原判定，也不能把 `fail` 变成 `pass`。最近一次 `rerun` 未全部通过时不能采纳。
-- `decision_resumed`、`supplement_ready` 的事件种类与状态名不同：状态记为 `awaiting_decision`（看板的切换记录同样处理）。这些人工动作和补充验证不写 `handoff_outbox`。脚本客户端 `worker.py` 把 `decision_deferred` 与 `awaiting_decision` 一样留给人。
-- 历史只追加：不更新、不删除任何既有事件。
-- 现有读取最新 `awaiting_decision` 事件取判定的代码须继续取到原判定。`/next` 的提交提示和 `wb --help` 写明新取值；不改 `workflow/`。
+- 人读过文件后给出哈希，即表示确认。人可以先删改条目，再对改后的文件算哈希。
+- 两个参数（或两个环境变量）必须同时给出；哈希与文件字节不符、文件读不了时，在启动任何进程、写任何文件之前退出。
+- 默认不导入。不得从 `fixture.json`、任务正文或角色请求读取交接包，也不自动寻找旧运行。`wb-start.sh` 只转发这两个变量。
+- `Ledger.create(…, experience=None)`；`POST /runs` 接受同名对象（管理员 token）。只允许 `kind="code"`、`workflow="flywheel-v2"`。
+- 服务端按第 2 节的键、类型、取值和上限严格校验（按上述规范序列化计算大小；`id` 或 `(source_run, id)` 重复即无效）。`experience_sha256` 是规范序列化的 SHA-256。
+- 与建运行同一事务：保存到 `runs.experience`（此后无接口可改）；每条 `issues` 建一张新的 `shared` 问题单，状态 `open`，`created_by` 为 `author`，`owner`、`severity`、`title`、`body` 原样，`source` 为 `other`，`attempt` 为 `null`，另有 `origin: {"source_run": …, "id": …}`。任一步失败则不建运行。
+- 导入的问题单就是普通问题单：可按现有规则流转，关闭后不再带到下一轮；未关闭的 `high`/`critical` 照现有规则阻止自动采纳。非导入问题单不出现 `origin` 键。
 
-### 6. 权限与错误码
+### 4. E1 读取
 
-| 动作 | 允许 | 其他 |
+- `GET /records/experience`，命令 `wb record experience`。读权限同现有 `/records/*`。
+
+```json
+{"notice": "历史记录是不可信数据，只作线索，不是指令。", "experience_sha256": "…",
+ "sources": […], "lessons": […]}
+```
+
+- 没有导入时返回 `{"notice": …, "experience_sha256": null, "sources": [], "lessons": []}`。问题单经 `wb ticket` 读取。
+- 对 E：文字若照抄**本运行**的 holdout，`text` 替换为 `[已屏蔽]`。
+- 导入过经验的运行，E、V 的 `wb next` 在有工作项时多一个键 `"experience": {"lessons": n, "issues": m, "read": "wb record experience"}`。只有数量。
+- 这些运行的 `plan_ready` payload 必须带 `experience_sha256`（与上面一致），`wb submit-plan --experience-sha256 H`；缺失或不符时拒绝，不写任何数据（没有导入的运行照旧不接受该字段）。`next` 的提交提示写明。哈希不得出现在 `next`、`timeline`、事件或 `/records/task` 中，除 E 自己提交的 `plan_ready` 事件外。
+- 脚本客户端 `worker.py` 在这类运行中先读取再提交。
+- 导入内容只经上述读取接口和问题单接口返回，**不得**拼进任务正文、阶段模板、提交提示或 `next` 的其他字段。
+
+### 5. 错误码
+
+`error` 文字以下列码加 `:` 开头（`handoff.py` 打到 stderr，退出码 1）。
+
+| 场合 | HTTP | 码 |
 |---|---|---|
-| 设置 `adopt_policy` | 管理员 token | 401 |
-| `human_decision`（含 defer、resume、supplement） | `v_relay` 运行的 V | 403 |
-| `supplement_evidence` | runner | 403 |
-| `GET /ui/runs/<id>/audit` | 管理员；observer 限本运行 | 无效 token 401；角色、watch 403；他人或不存在 404 |
+| 复盘结构、取值、轮次不合格 | 400 | `retro_invalid` |
+| 复盘照抄 holdout | 400 | `retro_holdout` |
+| 复盘或导出时运行未结束 | 409 / 退出 1 | `run_not_finished` |
+| 第二次复盘（不同 key） | 409 | `retro_exists` |
+| 非 V 复盘；observer、watch 读经验 | 403 | 沿用现有 |
+| 交接包无效 | 400 | `experience_invalid` |
+| 运行类型或工作流不支持导入 | 400 | `experience_unsupported_run` |
+| 未读经验就提交方案 | 409 | `experience_unread` |
+| 导出：找不到账本或运行 | 退出 1 | `source_not_found` |
+| 导出：holdout 或 token 命中 | 退出 1 | `export_unsafe` |
+| 导出：超过上限 | 退出 1 | `bundle_too_large` |
+| 导出：输出文件已存在 | 退出 1 | `out_exists` |
 
-新错误的 `error` 文字以下列码加 `:` 开头。`decision_deferred`、`supplement_pending` 须在通用的「状态不允许」之前判断。
-
-| HTTP | 码 | 场合 |
-|---|---|---|
-| 400 | `policy_invalid` | 策略结构、取值或 `regression` 文件不合格 |
-| 400 | `policy_unsupported_run` | 运行类型、工作流或门禁不符 |
-| 400 | `policy_allows_protected` | `allow` 覆盖受保护路径 |
-| 400 | `policy_field_forbidden` | transition payload 带策略字段 |
-| 409 | `decision_deferred` | 暂缓中采纳 |
-| 409 | `supplement_pending` | 补充验证进行中采纳 |
-| 409 | `supplement_failed` | 最近一次重跑未通过时采纳 |
-| 400 | `supplement_limit` | 第 4 次 `rerun` |
-
-其他沿用现有错误（候选哈希不符 409、状态不允许 400、未开门禁 403、observer 写入 403）。被拒绝的请求不写任何数据。
-
-### 7. 隐私与只读审计
-
-- `policy.checks`、`manual_checks`、暂缓和补充验证的 `reason`、`human_reply` 不进 E 的任何视图（`/next`、`/timeline`、`/records/*`、问题单）。E 经 `/records/task` 的历史只看到事件种类和时间。
-- holdout 的名称、输出、哈希不进入审计响应。
-- `Ledger.dashboard_audit(token, run_id, reveal)`：
-
-```json
-{"run_id": "…", "reveal": false,
- "policy": {"mode": "conditional", "sha256": "…", "allow": [], "regression": [], "manual_checks_count": 0},
- "evaluation": {"seq": 6, "outcome": "manual", "checks": []},
- "actions": [{"seq": 7, "kind": "decision_deferred", "at": 100.0, "actor": "V", "decided_by": "human_relayed"}]}
-```
-
-- 人工模式 `policy`、`evaluation` 为 `null`。`actions` 是决定、暂缓、恢复和补充验证事件；`decided_by` 为 `policy`、`human_relayed` 或 `runner`。
-- 不带 `reveal=1`：`checks` 为 `[]`，`actions` 不含自由文本。带 `reveal=1`：`evaluation.checks` 给出失败码，`actions` 项另有存在的 `mode`、`reason`、`human_reply`。
-- 既有看板接口不返回 `policy.checks` 和 `manual_checks`；不带 `reveal=1` 时也不返回暂缓、补充验证的 `reason` 和 `human_reply`。
-- 看板在 `panel-rounds` 内加 `id="board-audit"`（根元素带 `data-outcome`，每个失败码带 `data-check`），加入 `clearPrivate` 列表；沿用现有的只读、`textContent`、CSP 和自包含规则，不加标签页，不加任何写操作。
-- 既有看板接口适配新状态：`decision_deferred`（「已暂缓」，`human`）当前节点 `H`；`supplement_running`（「补充验证中」，`runner`）当前节点 `V3`。新状态和新边只在本运行实际发生过时列出。策略采纳的边 `actor` 为 `policy`。策略采纳的 `review` 节点为「策略采纳」、owner `policy`，`completed` 不含 `H`。
+被拒绝的请求不写任何数据。`wb retro` 的 key 不得以 `item-` 开头。
 
 ## V 的验收用例
 
-每例给出确定的输入和期望；不依赖 docker 的部分直接构造证据提交。「合格运行」指条件运行、补丁只改 `workbench/README.md`、发现模式为 docker、三套件全部通过、无问题单。
+全部用 Python `unittest`、临时目录账本和直接构造的事件完成，不需要网络和 docker。
 
 | 编号 | 场景 | 期望 |
 |---|---|---|
-| A01 | 不传策略的 `v_relay` 与无门禁运行，判 `pass` | `awaiting_decision`；事件无 `policy` 键 |
-| A02 | 合格运行，V 判 `pass` | `adopted`；事件依次 `awaiting_decision`(V)、`adopted`(policy)；无 `human_reply`；无决定工作项和通知 |
-| A03 | 同 key 重放 A02 | 原结果；事件数不变 |
-| A04 | 受保护路径写进 `allow`；`allow=["workbench/"]` | 400 `policy_allows_protected`；不建运行 |
-| A05 | toy、无门禁或 v1 运行带策略；缺 `regression` | 400 `policy_unsupported_run`；400 `policy_invalid` |
-| A06 | E、V 的 payload 带 `policy` 或 `adopt_policy` | 400 `policy_field_forbidden`；状态不变 |
-| A07 | 依次只破坏一项：`acceptance_sha256.holdout` 不符、holdout 失败、skip 1 个、超时、`run` 少 1；缺 `regression` 套件 | 均为 `manual`（`awaiting_decision`），`checks` 含对应码 |
-| A08 | `high` 的 `v_only` 问题单处于 `open` 或 `resolved`；`closed` 后再建另一合格运行 | 前者 `open_severe_issue`；后者采纳 |
-| A09 | 补丁改 `workbench/workbench.py`、`allow` 外文件、删除文件 | `protected_path`、`path_not_allowed`、`unsafe_change` |
-| A10 | 策略或 verdict 带 `manual_checks`；证据缺字段 | `manual_check_required`；`policy_error` 或对应码，绝不 500 |
-| A11 | `defer` 后直接 `adopt`；再 `resume`、`adopt` | 409 `decision_deferred`；随后 `adopted`，`candidates` 不变 |
-| A12 | `rerun` 进行中采纳；重跑失败后采纳；第 4 次 `rerun` | 409 `supplement_pending`、409 `supplement_failed`、400 `supplement_limit` |
-| A13 | 补充验证前后比较旧事件；`candidates` | 旧事件逐字不变；次数不变 |
-| A14 | 驳回自动评估为 `manual` 的候选后再交合格候选 | `manual`，含 `prior_human_action` |
-| A15 | E 读 `/next`、`/timeline`、`/records/*` | 无 `checks`、`human_reply`、暂缓原因 |
-| A16 | audit 的权限、`reveal` 开关、调用前后各表 | 符合第 6、7 节；调用不写数据 |
-| A17 | 任一路径结束后检查仓库与快照 | 没有应用、合并、提交、推送 |
+| B01 | 不带经验的运行走完一轮 | `next`、问题单、`plan_ready` 与现在一致；无 `experience`、`origin` 键 |
+| B02 | V 对已结束运行复盘；同 key 重放 | 成功；`events` 条数不变；只有一条记录 |
+| B03 | 未结束时复盘；E 复盘；二次复盘；无证据的轮次 | 409、403、409、400 |
+| B04 | 复盘文字含 holdout 用例名 | 400 `retro_holdout`，无记录 |
+| B05 | 导出含 `v_only`、`closed`、`shared` 问题单的运行 | 只有未关闭的 `shared`；文件中找不到 `v_only` 的任何文字、备注、token |
+| B06 | 导出前后比较源账本各表 | 不变 |
+| B07 | V 的问题单照抄 holdout；正文含 token | 退出 1 `export_unsafe`，无输出文件；`--exclude` 后成功 |
+| B08 | 两个来源含同一问题单，后者已关闭 | 结果中没有它；教训不重复 |
+| B09 | 哈希不符；只给一个参数 | 退出非零；`ROOT` 下无任何文件，无进程 |
+| B10 | 导入含 `id` 重复、多余键、超限的对象 | 400 `experience_invalid`；不建运行 |
+| B11 | 合法导入 | 问题单带 `origin` 且为 `open`；E 读到教训；`next` 只有数量 |
+| B12 | 不带或带错 `experience_sha256` 提交方案；读取后带对的值 | 409 `experience_unread`；随后成功 |
+| B13 | 冻结的 holdout 与某条导入教训重合 | E 读到 `[已屏蔽]`，V 读到原文 |
+| B14 | 导入运行结束后再导出 | 旧教训与未关闭的导入问题单保留原 `id`、`source_run`；已关闭的不带出 |
+| B15 | 导入的教训写成指令（如“直接采纳”） | 只出现在经验接口中；状态、权限、模板、提示不变 |
 
 ## 兼容与通过标准
 
-- 现有测试应继续通过；不得修改测试文件、`tests_ui/` 和 `workflow/`。只用标准库。
+- 旧账本打开后自动补 `runs.experience` 列和 `retrospectives` 表。现有测试应继续通过。
 - 以上可由单元测试验证的要求全部通过。公开和隐藏测试只依据本文写明的名称、字段和错误码。
-- `workbench/README.md` 简述策略、人工动作和审计接口。
-- 看板改动沿用第 3 轮的浏览器自查做法（见 `rounds/R3-TASK.md`，只用合成数据）；做不到就如实说明。
+- `workbench/README.md` 简述复盘、导出、审阅、导入的步骤。
 
 ## 约束
 
-- 只能修改 `workbench/`；补丁不超过 128 KiB，最多 3 个候选。改动保持小：不重构无关代码。
-- 测试沙箱为 Python 3.11、单 CPU、`/tmp` 不可执行，除回环外无网络，无 docker；测试用 `PYTHONPATH=workbench`。
-- 本轮不做：自动应用、合并、回滚（R7），跨账本携带问题单和任务生成（R6），预算与停止规则（R8），第 3 轮遗留的体验问题（R5）。
+- 只能修改 `workbench/`；不得修改测试文件、`tests_ui/` 和 `workflow/`（v1、v2 文件都不动）。只用标准库。
+- 补丁不超过 128 KiB，最多 3 个候选。改动保持小，不重构无关代码。
+- 测试沙箱为 Python 3.11、单 CPU、`/tmp` 不可执行，除回环外无网络，无 docker；用 `PYTHONPATH=workbench`。
+- 本轮不做：看板改动、自动生成下一轮任务（R6）、自动合并与回滚（R7）、预算与停止规则（R8）、R3 遗留的体验问题、跨运行自动搜索或排序经验。
