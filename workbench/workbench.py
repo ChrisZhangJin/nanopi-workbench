@@ -67,7 +67,7 @@ SUITES = ("public", "holdout")
 HANDOFF_MAX_TRIES = 5
 # opt-in versioned workflows (code runs only). Registry file workflow/<id>.json; contracts in workflow/contracts/.
 WORKFLOW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow")
-WORKFLOWS = ("flywheel-v1",)
+WORKFLOWS = ("flywheel-v1", "flywheel-v2")
 # fields of a public suite result E may see; the holdout is reduced to {passed, run, failed}
 E_SUITE_FIELDS = ("status", "exit_code", "run", "failures", "errors", "skipped", "duration_s", "timed_out",
                   "output_sha256", "output_bytes", "output_tail", "reason")
@@ -82,6 +82,11 @@ PLAN_FIELDS = ("hypothesis", "approach", "verification", "changes")
 CONTRACT_STEPS = {("E", "acceptance_frozen"): "E2", ("E", "verdict_fail"): "E2", ("E", "plan_ready"): "E3",
                   ("E", "decision_rejected"): "E2",
                   ("V", "new"): "V2", ("V", "evidence_ready"): "V4", ("runner", "candidate_ready"): "V3"}
+# workflows with a human-review contract: the node served to V in awaiting_decision, only for runs with human_gate
+GATE_CONTRACT_NODES = {"flywheel-v2": "H"}
+# workflows whose contracts must pass validate_contract on every load (v1 templates predate 交接)
+VALIDATED_WORKFLOWS = ("flywheel-v2",)
+CONTRACT_HEADINGS = ("目的", "输入", "必须产出", "完成标准", "禁止事项", "阻塞时如何报告", "交接")
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -111,6 +116,52 @@ class WBError(ValueError):
         self.code = code
 
 
+def validate_contract(markdown):
+    """Problems of one stage template as strings, [] when valid: each CONTRACT_HEADINGS entry must be a level-2
+    heading, present once, in that order, with a non-blank body. Headings inside fenced code blocks do not count;
+    other level-2 headings are allowed; ### and deeper belong to the enclosing section. A non-string is treated as an
+    empty document, so every heading is reported missing."""
+    if not isinstance(markdown, str):
+        markdown = ""
+    found, body, fence = [], None, None  # found: [(heading, [body lines])]; fence: the opening marker
+    for line in markdown.lstrip("\ufeff").splitlines():
+        mark = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:  # code lines are section content, but never headings (the marker lines alone are not content)
+            if mark and mark.group(1).startswith(fence) and not mark.group(2).strip():
+                fence = None
+                continue
+        elif mark and not (mark.group(1)[0] == "`" and "`" in mark.group(2)):
+            fence = mark.group(1)
+            continue
+        else:
+            head = re.match(r" {0,3}(#{1,2})(?:[ \t]+(.*))?$", line.rstrip())
+            if head:  # a level-1 or level-2 heading ends the current section
+                body = None
+                if len(head.group(1)) == 2:
+                    title = re.sub(r"(?:^|[ \t]+)#+$", "", (head.group(2) or "").strip()).strip()
+                    body = []
+                    found.append((title, body))
+                continue
+        if body is not None:
+            body.append(line)
+    problems, order = [], []
+    for name in CONTRACT_HEADINGS:
+        bodies = [b for title, b in found if title == name]
+        if not bodies:
+            problems.append(f"missing heading: {name}")
+        elif len(bodies) > 1:
+            problems.append(f"duplicate heading: {name}")
+        if any(not "".join(b).strip() for b in bodies):
+            problems.append(f"empty section: {name}")
+    for title, _ in found:
+        if title in CONTRACT_HEADINGS and title not in order:
+            order.append(title)
+    for first, second in zip(order, order[1:]):
+        if CONTRACT_HEADINGS.index(first) > CONTRACT_HEADINGS.index(second):
+            problems.append(f"wrong heading order: {second} must come before {first}")
+    return problems
+
+
 def load_workflow(name):
     """Registry + every contract file it names. sha256 covers the registry bytes and each contract (path, bytes)
     in sorted path order, so any edit to the workflow files changes the hash frozen at run creation."""
@@ -133,6 +184,14 @@ def load_workflow(name):
                     contracts[path] = f.read()
             except OSError as e:
                 raise WBError(500, f"workflow contract {path} unreadable: {e}")
+    if name in VALIDATED_WORKFLOWS:
+        for path in sorted(contracts):
+            try:
+                problems = validate_contract(contracts[path].decode("utf-8"))
+            except UnicodeDecodeError as e:
+                raise WBError(500, f"workflow contract {path} unreadable: {e}")
+            if problems:
+                raise WBError(500, f"workflow contract {path} invalid: {'; '.join(problems)}")
     h = hashlib.sha256(raw)
     for path in sorted(contracts):
         h.update(path.encode() + b"\0" + contracts[path] + b"\0")
@@ -719,10 +778,12 @@ class Ledger:
     def _contract_for(self, row, role):
         """Markdown contract of the role's next step in a workflow run, or None. The frozen registry sha must still
         match the files on disk: a changed workflow cannot serve contracts to a run created under the old one."""
+        frozen = json.loads(row["workflow"])
         step = CONTRACT_STEPS.get((role, row["state"]))
+        if step is None and role == "V" and row["state"] == "awaiting_decision" and row["human_gate"]:
+            step = GATE_CONTRACT_NODES.get(frozen["id"])
         if step is None:
             return None
-        frozen = json.loads(row["workflow"])
         wf = load_workflow(frozen["id"])
         if wf["sha256"] != frozen["sha256"]:
             raise WBError(409, "workflow files changed since this run was created; contract refused")

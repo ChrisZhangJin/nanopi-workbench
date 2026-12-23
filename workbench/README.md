@@ -151,6 +151,10 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 
 `nanopi_pull.py` starts the server and scripted V/runner pull clients. Each round it does a read-only **pre-check** (`wb inbox --work` with E's token) and wakes `nanopi -p` only when E has work items (chat alone never wakes it), standing in for a client-side `/loop`. nanopi gets `--skill skill/workbench -S -C --no-hooks --max-turns 15 --token-budget 300000`, a 600 s timeout, `wb` on `PATH`, and only `WB_URL`/`WB_TOKEN` (inherited `NANOPI_*` agent-mode variables and `WB_ADMIN_TOKEN` are scrubbed). Optional `--tools LIST` and `--model NAME` are passed through to nanopi (default: not passed). The skill loop is `wb next` -> work -> `wb submit ... --key item-<id> && wb ack <id>` -> `wb next`. `summary.json` records model calls per wake (tool_call batches + final answer, counted from the transcript). Nothing parses nanopi output or submits for it. At most 4 wakes; each wake's `session.jsonl` and `envelope.json` are kept under the run dir, and `summary.json` records the timeline and transcript facts. `testdata/fake_nanopi` is a model-free stand-in used by the tests.
 
+## Workflow runs
+
+`"workflow"` on a `code` run is opt-in: `flywheel-v1` (the version used by the demos) or `flywheel-v2` (same nodes and edges, one validated template per step under `workflow/contracts/v2/`). `wb next` returns the template of your current step as `contract`; in a v2 run with `human_gate`, V in `awaiting_decision` also gets H's (human review) template. Without `workflow` the run is a plain run.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
