@@ -108,6 +108,14 @@
 - `Ledger.tickets(token, status=None)`，路由 `GET /tickets` 或 `GET /tickets?status=open`，返回 `{"tickets": [问题单, …]}`，按新建先后排列，每项含第 4 节全部字段，不含 `history`。`status` 不在四个取值内时返回 400。
 - `Ledger.ticket(token, ticket_id)`，路由 `GET /tickets/<id>`，返回 `{"ticket": {第 4 节全部字段, "history": […]}}`。
 
+`GET /tickets` 的返回示例（`GET /tickets/<id>` 的 `ticket` 在此基础上多一个 `history`）：
+
+```json
+{"tickets": [{"id": "9f3c0a7be1d2", "run_id": "ab12cd34ef56", "title": "空输入时报错", "body": "复现步骤…",
+  "source": "experiment", "severity": "high", "owner": "E", "visibility": "shared", "attempt": 1,
+  "status": "in_progress", "created_by": "V", "created_at": 1.0, "updated_at": 2.0}]}
+```
+
 `history` 按时间升序，每项的键固定如下，新建项的 `note` 为 `null`：
 
 ```json
@@ -187,6 +195,17 @@
 7. 403：转换合法但角色不符。
 8. 400：命中 holdout 检查。
 
+示例（`error` 的文字仅供参考，另有写明的除外）：
+
+| 请求 | 结果 |
+|---|---|
+| runner 调用 `POST /tickets` | 403 `{"error": "runner may not write tickets"}` |
+| V 新建时 `severity` 为 `urgent` | 400 `{"error": "severity must be low, medium, high or critical"}` |
+| E 读取 `v_only` 问题单或不存在的 id | 404 `{"error": "no such ticket"}` |
+| E 把 `open` 改为 `resolved` | 400 `{"error": "invalid ticket transition open -> resolved"}` |
+| E 把 `resolved` 改为 `closed` | 403 `{"error": "E may not move a ticket from resolved to closed"}` |
+| V 的 `shared` 问题单 `body` 含隐藏测试名 | 400 `{"error": "body contains holdout content"}` |
+
 ### 11. `wb` 命令
 
 ```
@@ -198,7 +217,20 @@ wb ticket new --title T --body T --source S --severity S --owner E|V [--visibili
 wb ticket update ID [--status S] [--note T] --key K
 ```
 
-- 成功时在 stdout 原样输出对应路由返回的 JSON，退出码 0。
+示例：
+
+```
+$ wb ticket update 9f3c0a7be1d2 --status in_progress --key t-3
+{
+  "id": "9f3c0a7be1d2",
+  "ok": true,
+  "status": "in_progress"
+}
+$ wb ticket show nope        # stderr，退出码 1
+wb: error: HTTP 404 on GET /tickets/nope: no such ticket
+```
+
+- 成功时在 stdout 输出对应路由返回的 JSON（沿用现有 `emit` 的缩进和键排序），退出码 0。
 - 服务端拒绝时沿用现有格式：错误写到 stderr，stdout 为空，退出码 1。取值由服务端校验，`wb` 不用 `choices` 限制。
 - 在 `wb` 文件开头的说明中补充这些命令。
 
