@@ -413,10 +413,13 @@ observer 和管理员 token 适用同一规则：
 新增 `workbench/preview_dashboard.py`，让人在任意检出目录中查看候选版本的看板：
 
 ```
-python3 -B workbench/preview_dashboard.py [--port N]
+python3 -B workbench/preview_dashboard.py [--host H] [--port N]
 ```
 
-- 在临时目录新建账本并写入合成数据，只监听 `127.0.0.1`；默认端口 0（系统分配）。不需要 docker。
+- 在临时目录新建账本并写入合成数据，只提供这份合成数据；默认端口 0（系统分配）。不需要 docker。除系统临时目录外不写任何文件（检出目录可能是只读的）。
+- `--host H` 是监听地址（IPv4），默认 `127.0.0.1`。服务绑定 H，`url` 使用 H 和实际端口；H 为 `0.0.0.0` 时 `url` 使用 `127.0.0.1`。
+- H 不是回环地址（`127.0.0.0/8`）时，包括 `0.0.0.0`，向 stderr 输出一行警告，说明 token 经明文 HTTP 传输，警告中不含 token；H 是回环地址时不输出该警告。stdout 第一行始终是下面的 JSON 对象。
+- 单元测试只在本机回环上访问预览：不带 `--host`、`--host 127.0.0.1`，以及 `--host 0.0.0.0`（经 `127.0.0.1` 访问）。
 - 不读取任何已有账本或 token 文件，忽略环境变量 `WB_ADMIN_TOKEN` 和 `WB_LARK_WEBHOOK_URL`，不发通知。
 - stdout 第一行是一个 JSON 对象并立即刷新，之后保持运行：
 
@@ -445,9 +448,47 @@ python3 -B workbench/preview_dashboard.py [--port N]
 
 第 1 至 17 节中可由单元测试验证的要求全部通过。公开测试和隐藏测试只依据本文写明的名称、字段、规则和错误码。下面的人工清单不写成测试。
 
+## 浏览器自查（E 和 V，不是单元测试，不属于冻结的验收）
+
+E 和 V 可以使用 nanopi 配置中已有的 Playwright MCP（工具名形如 `mcp__playwright__browser_navigate`、`browser_snapshot`、`browser_take_screenshot`、`browser_console_messages`、`browser_evaluate`、`browser_resize`）。浏览器在单独的容器中运行：能访问宿主机局域网地址上的端口，但那里的 `127.0.0.1` 是浏览器容器自己，所以只监听回环的预览打不开。下文的 `<局域网地址>` 指宿主机的局域网 IPv4，运行时自行填入，不要写进提交的文件。
+
+E，每次提交候选之前：
+
+- 在方案的 `verification` 字段写明将做浏览器自查。
+- 在自己的检出目录运行 `python3 -B workbench/preview_dashboard.py --host <局域网地址>`，用浏览器打开输出的 `url`，通过登录表单登录。
+- 逐项检查下面的人工目视检查清单，确认控制台没有报错；用 `browser_resize` 检查 390px 宽度；工具支持时检查「减少动态效果」，不支持就写明未检查。
+- 停止预览，用 `wb say` 报告结果：查了哪些、发现什么、哪些没查。
+
+V，拿到证据之后、请人决定之前：
+
+- 把候选补丁应用到自己的临时检出目录，独立检查同一份清单，不以 E 的报告代替。
+- 裁决仍只依据冻结的验收和通过规则。浏览器中的发现写进给人的报告，必要时另开问题单，由人决定是否据此拒绝并写明理由。
+- 预览运行的是 E 写的代码，不要直接在宿主机上运行，应放进容器：
+
+```
+docker run -d --name wb-preview-v --pull never --init --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m --user 65534:65534 \
+  --cap-drop ALL --security-opt no-new-privileges --memory 512m --pids-limit 64 \
+  -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp \
+  -p <局域网地址>::8000 -v <检出目录>:/work/repo:ro -w /work/repo \
+  wb-runner-git:local python3 -B workbench/preview_dashboard.py --host 0.0.0.0 --port 8000
+docker logs wb-preview-v          # 第一行 JSON 中有 token
+docker port wb-preview-v 8000     # 查看发布端口
+docker rm -f wb-preview-v         # 检查完后清理
+```
+
+- 容器内监听 `0.0.0.0`，所以 JSON 中的 `url` 只在容器内有效；浏览器应打开 `http://<局域网地址>:<发布端口>/ui`。
+- `<检出目录>` 用宿主机上的绝对路径，且须让容器内的非 root 用户可读（`mktemp -d` 建的目录默认不可读）；其中不要放隐藏测试或其他私有文件。不要挂载 docker socket，不要发布其他端口。
+
+E 和 V 都要遵守：
+
+- 浏览器服务由 E 和 V 共用，只打开合成数据的预览。不打开真实运行的看板，不输入真实 token，不显示私有验收内容；截图和文件名中不得出现隐藏测试的内容。
+- 检查完关闭页面。
+- 没有实际做过的目视检查不得说成做过。MCP 不可用时如实说明，然后继续流程。
+
 ## 人工目视检查清单（不在测试范围内）
 
-沙箱没有浏览器和 node，测试通过不代表页面能正常运行（脚本语法错误也测不出来）。采纳前由人运行第 16 节的预览命令，打开 `url`，逐项确认：
+测试沙箱没有浏览器和 node，测试通过不代表页面能正常运行（脚本语法错误也测不出来）。E 和 V 会先按上一节用浏览器自查，但以人的检查为准。采纳前由人运行第 16 节的预览命令，打开 `url`，逐项确认：
 
 最重要的三项：
 
@@ -469,5 +510,5 @@ python3 -B workbench/preview_dashboard.py [--port N]
 ## 约束
 
 - 只能修改 `workbench/`，不能修改测试文件；补丁不超过 128 KiB，最多 3 个候选。
-- 沙箱为 Python 3.11、有 git、单 CPU、`/tmp` 不可执行；除本机回环外无网络，无浏览器、node、docker。测试需用 `PYTHONPATH=workbench` 直接导入模块；脚本用 `python3` 启动。
+- 测试沙箱为 Python 3.11、有 git、单 CPU、`/tmp` 不可执行；除本机回环外无网络，无浏览器、node、docker，自动测试不得依赖这些。E 和 V 在沙箱外可通过 Playwright MCP 使用浏览器，仅用于「浏览器自查」一节。测试需用 `PYTHONPATH=workbench` 直接导入模块；脚本用 `python3` 启动。
 - 本轮不做跨账本的任务历史和问题单导出导入（第 4 轮），不在看板上做任何写操作。
