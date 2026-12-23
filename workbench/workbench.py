@@ -5,7 +5,7 @@ The server never launches or pushes to agents. Clients pull GET /inbox, act, the
 Usage: WB_ADMIN_TOKEN=... python3 workbench.py <db_path> [port]   (port 0 = ephemeral; printed on stdout)
 """
 import hashlib, hmac, json, os, re, sqlite3, sys, threading, time, uuid
-from urllib.parse import urlsplit, quote
+from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
 import runner_code
@@ -16,11 +16,12 @@ from urllib.request import Request, urlopen
 ROLES = ("E", "V", "runner", "human")
 # role -> scopes carried by its per-run token. "read_all" implies every read_* scope.
 SCOPES = {
-    "E": {"read_public", "submit_candidate", "say", "read_inbox_summary"},
-    "V": {"read_public", "read_private", "freeze_acceptance", "submit_verdict", "say", "read_inbox_summary"},
+    "E": {"read_public", "submit_candidate", "say", "read_inbox_summary", "write_ticket"},
+    "V": {"read_public", "read_private", "freeze_acceptance", "submit_verdict", "say", "read_inbox_summary",
+          "write_ticket"},
     # V also gets RELAY_SCOPE, added by _auth only for runs created with human_gate
     "runner": {"read_public", "read_private", "read_candidate", "submit_evidence", "read_inbox_summary"},
-    "human": {"read_all", "say"},
+    "human": {"read_all", "say", "write_ticket"},
 }
 # watch token (per agent role, sidecar only): the inbox summary and nothing else
 WATCH_SCOPES = {"read_inbox_summary"}
@@ -88,6 +89,17 @@ GATE_CONTRACT_NODES = {"flywheel-v2": "H"}
 VALIDATED_WORKFLOWS = ("flywheel-v2",)
 CONTRACT_HEADINGS = ("目的", "输入", "必须产出", "完成标准", "禁止事项", "阻塞时如何报告", "交接")
 
+# shared-area tickets: allowed values, UTF-8 byte limits and status moves (docs/guides/shared-area.md)
+TICKET_VALUES = {"source": ("task", "experiment", "review", "human", "other"),
+                 "severity": ("low", "medium", "high", "critical"), "owner": ("E", "V"),
+                 "visibility": ("shared", "v_only"), "status": ("open", "in_progress", "resolved", "closed")}
+TICKET_BYTES = {"title": 200, "body": 8192, "note": 4096}
+TICKET_REQUIRED = ("title", "body", "source", "severity", "owner")
+# (from, to) -> who may do it besides the human: "owner" is the ticket's owning ring
+TICKET_MOVES = {("open", "in_progress"): "owner", ("in_progress", "open"): "owner", ("in_progress", "resolved"): "owner",
+                ("open", "closed"): "V", ("resolved", "closed"): "V", ("resolved", "in_progress"): "V"}
+MASKED = "[已屏蔽]"
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, task TEXT NOT NULL, state TEXT NOT NULL,
@@ -107,6 +119,12 @@ CREATE TABLE IF NOT EXISTS handoff_outbox(event_seq INTEGER PRIMARY KEY, run_id 
   next_try REAL NOT NULL DEFAULT 0, sent INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS activity(run_id TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL,
   at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS ticket_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  ticket_id TEXT NOT NULL, op TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS ticket_events_no_update BEFORE UPDATE ON ticket_events
+  BEGIN SELECT RAISE(ABORT, 'ticket_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS ticket_events_no_delete BEFORE DELETE ON ticket_events
+  BEGIN SELECT RAISE(ABORT, 'ticket_events is append-only'); END;
 """
 
 
@@ -201,6 +219,64 @@ def load_workflow(name):
 
 def can(scopes, scope):
     return scope in scopes or (scope.startswith("read_") and "read_all" in scopes)
+
+
+def _files_of(half):
+    """{name: text} of one acceptance half; {} when it is not frozen or not in the code-run shape."""
+    files = half.get("files") if isinstance(half, dict) else None
+    return {n: c for n, c in files.items() if isinstance(c, str)} if isinstance(files, dict) else {}
+
+
+def _text_lines(text):
+    """Stripped lines long enough to be recognised as a copy: 20+ characters with a letter or digit."""
+    lines = (line.strip() for line in re.split(r"[\r\n]+", text)) if isinstance(text, str) else ()
+    return {line for line in lines if len(line) >= 20 and any(c.isalnum() for c in line)}
+
+
+def _identifier(name):
+    """Whole-identifier pattern. Not \\b: only ASCII letters, digits and _ extend a name, so 中文test_x中文 matches."""
+    return re.compile(r"(?<![A-Za-z0-9_])(?i:" + re.escape(name) + r")(?![A-Za-z0-9_])")
+
+
+def _holdout_markers(public, private, evidence):
+    """What gives the holdout away: (name patterns, sha256 strings, lines), without what is public anyway."""
+    open_files, sealed = _files_of(public), _files_of(private)
+    names = set()
+    for name, src in sealed.items():
+        names |= {name, name[:-3] if name.endswith(".py") else name}
+        names.update(re.findall(r"(?<!\w)def\s+(test_\w*)", src))
+        names.update(c for c in re.findall(r"(?<!\w)class\s+(\w+)\s*[(:\[]", src) if "test" in c.lower())
+    open_text = "\n".join([*open_files, *open_files.values()])
+    folded = open_text.lower()
+    patterns = [p for n, p in ((n, _identifier(n)) for n in sorted(names) if n.strip())
+                if not (n.lower() in folded and p.search(open_text))]
+    hashes = [private.get("sha256")] if isinstance(private, dict) else []
+    hashes += [hashlib.sha256(src.encode("utf-8", "surrogatepass")).hexdigest() for src in sealed.values()]
+    lines = set().union(*map(_text_lines, sealed.values()))
+    open_lines = set().union(*map(_text_lines, open_files.values()))
+    for ev in evidence or ():
+        suites = ev.get("suites") if isinstance(ev, dict) else None
+        suites = suites if isinstance(suites, dict) else {}
+        pub, hold = (suites[n] if isinstance(suites.get(n), dict) else {} for n in SUITES)
+        hashes.append(hold.get("output_sha256"))
+        lines |= _text_lines(hold.get("output_tail"))
+        open_lines |= _text_lines(pub.get("output_tail"))
+    return patterns, [h.lower() for h in hashes if isinstance(h, str)], lines - open_lines
+
+
+def _has_marker(text, markers):
+    patterns, hashes, lines = markers
+    if any(p.search(text) for p in patterns) or any(line in text for line in lines):
+        return True
+    # any 12 consecutive hex digits of a hash count, even when more hex digits happen to touch them
+    return any(run[i:i + 12] in h for run in re.findall(r"[0-9a-f]{12,}", text.lower())
+               for i in range(len(run) - 11) for h in hashes)
+
+
+def holdout_leak(text, public, private, evidence):
+    """True when text copies a holdout name, hash or line. public/private: the frozen acceptance halves (None before
+    the freeze); evidence: every evidence_ready payload of the run. Catches copies only, not paraphrases."""
+    return _has_marker(text, _holdout_markers(public, private, evidence))
 
 
 class Ledger:
@@ -918,6 +994,263 @@ class Ledger:
                 self.db.rollback()
                 raise
 
+    # --- shared area: records derived from runs/events, and append-only tickets ------------------------------
+    def _reader(self, token):
+        """(run, role, scopes) of a role token that may read the shared area; observer and watch tokens: 403."""
+        run, role, scopes = self._auth(token)
+        if role == "observer":
+            raise WBError(403, "observer token may only read the dashboard endpoints")
+        if not can(scopes, "read_public"):
+            raise WBError(403, f"{role} may not read the shared area")
+        return run, role, scopes
+
+    def _ticket_writer(self, token):
+        run, role, scopes = self._auth(token, mutating=True)
+        if not can(scopes, "write_ticket"):
+            raise WBError(403, f"{role} may not write tickets")
+        return run, role, scopes
+
+    def task_record(self, token):
+        """The run's task and its event history (no payloads, no chat); the same for every reading role."""
+        with self.lock:
+            run, _, _ = self._reader(token)
+            r = self._row(run)
+            spec = json.loads(r["spec"]) if r["spec"] else {}
+            history = [dict(e) for e in self.db.execute(
+                "SELECT seq,kind,actor,at FROM events WHERE run_id=? AND kind<>'chat' ORDER BY seq", (run,))]
+            return {"task": {
+                "run_id": run, "kind": r["kind"], "task": r["task"], "state": r["state"],
+                "fixture": spec.get("fixture"), "base_sha256": spec.get("sha256"),
+                "workflow": json.loads(r["workflow"])["id"] if r["workflow"] is not None else None,
+                "human_gate": r["human_gate"], "candidates": r["candidates"], "max_candidates": r["max_candidates"],
+                "created_at": r["created"], "updated_at": history[-1]["at"] if history else r["created"],
+                "history": history}}
+
+    def experiment_records(self, token):
+        """One record per attempt; the same for every reading role, so only what E may see."""
+        with self.lock:
+            run, _, _ = self._reader(token)
+            return {"experiments": self._experiments(run)}
+
+    def _experiments(self, run):
+        if self._row(run)["kind"] != "code":
+            return []
+        out = []
+
+        def begin(plan):
+            out.append({"attempt": len(out) + 1, "plan": plan, "change": None, "evidence": None, "verdict": None,
+                        "decision": None})
+        # The state machine runs attempts strictly one after another, so every event belongs to the last record.
+        for e in self.db.execute("SELECT seq,kind,payload FROM events WHERE run_id=? AND kind<>'chat' ORDER BY seq",
+                                 (run,)).fetchall():
+            kind, seq, p = e["kind"], e["seq"], json.loads(e["payload"])
+            if kind == "plan_ready":
+                begin(p.get("plan"))
+            elif kind == "candidate_ready":
+                if not out or out[-1]["change"] is not None:  # no plan_ready: a run without a workflow
+                    begin(p.get("plan"))
+                out[-1]["change"] = {"seq": seq, "sha256": p.get("sha256"), "paths": p.get("paths"),
+                                     "bytes": len((p.get("patch") or "").encode("utf-8"))}
+            elif not out:
+                continue
+            elif kind == "evidence_ready":
+                suites = p.get("suites") if isinstance(p.get("suites"), dict) else {}
+                pub = suites.get("public") if isinstance(suites.get("public"), dict) else {}
+                out[-1]["evidence"] = {"seq": seq, "status": p.get("status"),
+                                       "public": {k: pub.get(k) for k in ("exit_code", "run", "failures", "errors")},
+                                       "holdout": self._suite_for_e("holdout", suites.get("holdout"))}
+            elif kind in ("verdict_fail", "awaiting_decision"):
+                # for_e holds the validated public summary (workflow runs); without a workflow V may give one at the
+                # top level, unvalidated, so only a string is used. V's reasons are never read here.
+                for_e = p.get("for_e") if isinstance(p.get("for_e"), dict) else {}
+                summary = for_e.get("summary", p.get("summary"))
+                out[-1]["verdict"] = {"seq": seq, "verdict": p.get("verdict"),
+                                      "summary": summary if isinstance(summary, str) else None}
+            elif kind in DECISION_EVENTS:
+                out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", "")}
+        return out
+
+    def _run_markers(self, run):
+        r = self._row(run)
+        public, private = (json.loads(r[c]) if r[c] is not None else None
+                           for c in ("acceptance_public", "acceptance_private"))
+        return _holdout_markers(public, private, [json.loads(e["payload"]) for e in self.db.execute(
+            "SELECT payload FROM events WHERE run_id=? AND kind='evidence_ready' ORDER BY seq", (run,))])
+
+    def _visible_tickets(self, run, scopes):
+        """{id: ticket with history} in creation order, folded from ticket_events. Without read_private, v_only
+        tickets are left out: to E they do not exist."""
+        out = {}
+        for e in self.db.execute("SELECT ticket_id,op,actor,payload,at FROM ticket_events WHERE run_id=? ORDER BY seq",
+                                 (run,)):
+            p, tid = json.loads(e["payload"]), e["ticket_id"]
+            if e["op"] == "create":
+                out[tid] = {"id": tid, "run_id": run, **p, "status": "open", "created_by": e["actor"],
+                            "created_at": e["at"], "history": []}
+            t = out[tid]
+            t["status"] = p.get("status") or t["status"]
+            t["updated_at"] = e["at"]
+            t["history"].append({"op": e["op"], "actor": e["actor"], "at": e["at"], "status": t["status"],
+                                 "note": p.get("note")})
+        if can(scopes, "read_private"):
+            return out
+        return {tid: t for tid, t in out.items() if t["visibility"] == "shared"}
+
+    def _mask_tickets(self, run, tickets):
+        """For E: replace every text by V or the human that now matches the holdout (it may predate the freeze)."""
+        markers = self._run_markers(run)
+
+        def mask(obj, name):
+            if obj[name] is not None and _has_marker(obj[name], markers):
+                obj[name] = MASKED
+        for t in tickets:
+            if t["created_by"] != "E":
+                mask(t, "title")
+                mask(t, "body")
+            for h in t["history"]:
+                if h["actor"] != "E":
+                    mask(h, "note")
+
+    @staticmethod
+    def _ticket_value(name, value):
+        """400 unless value is valid for this ticket field (or the idempotency key)."""
+        if name in TICKET_VALUES:
+            allowed = TICKET_VALUES[name]
+            if not isinstance(value, str) or value not in allowed:
+                raise WBError(400, f"{name} must be {', '.join(allowed[:-1])} or {allowed[-1]}")
+            return
+        if name == "key" and (not isinstance(value, str) or not value):
+            raise WBError(400, "idempotency key required")
+        if not isinstance(value, str) or (name != "key" and not value.strip()):
+            raise WBError(400, f"{name} must be a non-empty string")
+        try:
+            size = len(value.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise WBError(400, f"{name} is not valid Unicode text")
+        if name == "key":
+            if value.startswith("item-"):  # reserved: these keys are receipts for inbox work items
+                raise WBError(400, "ticket keys may not start with item-")
+        elif size > TICKET_BYTES[name]:
+            raise WBError(400, f"{name} exceeds {TICKET_BYTES[name]} bytes")
+
+    @staticmethod
+    def _ticket_fields(fields, allowed):
+        if not isinstance(fields, dict):
+            raise WBError(400, "the ticket request must be a JSON object")
+        extra = set(fields) - set(allowed)
+        if extra:
+            raise WBError(400, f"unexpected ticket fields {sorted(map(str, extra))}")
+
+    def _refuse_holdout(self, run, role, visibility, texts):
+        """400 when V or the human copies the holdout into a shared ticket. E's text is never checked: a refusal
+        would tell E which names exist."""
+        if role == "E" or visibility != "shared":
+            return
+        markers = self._run_markers(run)
+        for name, text in texts.items():
+            if _has_marker(text, markers):
+                raise WBError(400, f"{name} contains holdout content")
+
+    def _write_ticket(self, run, role, tid, op, payload, key, fingerprint, status):
+        """One ticket_events row and its idempotency result in one commit."""
+        self.db.commit()  # a pending dashboard activity marker (_touch) must not depend on this write
+        result = {"ok": True, "id": tid, "status": status}
+        try:
+            self.db.execute("INSERT INTO ticket_events(run_id,ticket_id,op,actor,payload,at) VALUES(?,?,?,?,?,?)",
+                            (run, tid, op, role, json.dumps(payload, sort_keys=True), time.time()))
+            self._remember(run, role, key, fingerprint, result)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return result
+
+    # Ticket requests are fully checked before the first write, so a refusal needs no rollback (which would also drop
+    # another role's pending activity marker). The order of the checks is part of the interface.
+    def create_ticket(self, token, fields, key):
+        with self.lock:
+            run, role, _ = self._ticket_writer(token)
+            self._ticket_fields(fields, (*TICKET_REQUIRED, "visibility", "attempt"))
+            if role == "E" and fields.get("visibility") == "v_only":
+                raise WBError(403, "E may not create v_only tickets")
+            for name in TICKET_REQUIRED:
+                if name not in fields:
+                    raise WBError(400, f"{name} is required")
+                self._ticket_value(name, fields[name])
+            visibility = fields.get("visibility", "shared" if role == "E" else "v_only")
+            self._ticket_value("visibility", visibility)
+            if fields["owner"] == "E" and visibility == "v_only":
+                raise WBError(400, "a ticket owned by E must be shared")
+            attempt = fields.get("attempt")
+            if attempt is not None and (type(attempt) is not int or
+                                        attempt not in [x["attempt"] for x in self._experiments(run)]):
+                raise WBError(400, "attempt must be the number of an existing attempt")
+            self._ticket_value("key", key)
+            fingerprint = json.dumps(["ticket", "create", fields], sort_keys=True)
+            prior = self._replay(run, role, key, fingerprint)
+            if prior is not None:
+                return prior
+            self._refuse_holdout(run, role, visibility, {k: fields[k] for k in ("title", "body")})
+            return self._write_ticket(run, role, uuid.uuid4().hex[:12], "create",
+                                      {**fields, "visibility": visibility, "attempt": attempt}, key, fingerprint, "open")
+
+    def tickets(self, token, status=None):
+        """Tickets the caller may see, in creation order, without history; optionally only one status."""
+        with self.lock:
+            run, _, scopes = self._reader(token)
+            if status is not None:
+                self._ticket_value("status", status)
+            found = [t for t in self._visible_tickets(run, scopes).values() if status in (None, t["status"])]
+            if not can(scopes, "read_private"):
+                self._mask_tickets(run, found)
+            return {"tickets": [{k: v for k, v in t.items() if k != "history"} for t in found]}
+
+    def _find_ticket(self, run, scopes, ticket_id):
+        """Unknown, another run's and hidden tickets get the same answer."""
+        t = self._visible_tickets(run, scopes).get(ticket_id) if isinstance(ticket_id, str) else None
+        if t is None:
+            raise WBError(404, "no such ticket")
+        return t
+
+    def ticket(self, token, ticket_id):
+        with self.lock:
+            run, _, scopes = self._reader(token)
+            t = self._find_ticket(run, scopes, ticket_id)
+            if not can(scopes, "read_private"):
+                self._mask_tickets(run, [t])
+            return {"ticket": t}
+
+    def update_ticket(self, token, ticket_id, fields, key):
+        """Move a ticket and/or comment on it. Only status changes; every other field is fixed at creation."""
+        with self.lock:
+            run, role, scopes = self._ticket_writer(token)
+            self._ticket_fields(fields, ("status", "note"))
+            if not fields:
+                raise WBError(400, "give status, note or both")
+            for name, value in fields.items():
+                self._ticket_value(name, value)
+            new = fields.get("status")
+            if new in ("resolved", "closed") and "note" not in fields:
+                raise WBError(400, f"note is required when status becomes {new}")
+            self._ticket_value("key", key)
+            fingerprint = json.dumps(["ticket", "update", ticket_id if isinstance(ticket_id, str) else None, fields],
+                                     sort_keys=True)
+            prior = self._replay(run, role, key, fingerprint)
+            if prior is not None:
+                return prior
+            t = self._find_ticket(run, scopes, ticket_id)
+            old = t["status"]
+            if old == "closed":
+                raise WBError(400, "ticket is closed")
+            if new is not None:
+                who = TICKET_MOVES.get((old, new))
+                if who is None:
+                    raise WBError(400, f"invalid ticket transition {old} -> {new}")
+                if role not in ("human", t["owner"] if who == "owner" else who):
+                    raise WBError(403, f"{role} may not move a ticket from {old} to {new}")
+            self._refuse_holdout(run, role, t["visibility"], {k: v for k, v in fields.items() if k == "note"})
+            return self._write_ticket(run, role, ticket_id, "update", fields, key, fingerprint, new or old)
+
     # --- observer dashboard (read-only) ------------------------------------------------------------------
     def _touch(self, run, role, kind, seq):
         """Best-effort last-activity marker for the dashboard; never fails a write."""
@@ -1284,6 +1617,10 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/task"): lambda: L.task(t),
             ("GET", "/repo"): lambda: L.repo(t),
             ("GET", "/timeline"): lambda: L.timeline(t),
+            ("GET", "/records/task"): lambda: L.task_record(t),
+            ("GET", "/records/experiments"): lambda: L.experiment_records(t),
+            ("GET", "/tickets"): lambda: L.tickets(t, self.status_filter(query)),
+            ("POST", "/tickets"): lambda: L.create_ticket(t, *self.ticket_request(d)),
             ("GET", "/ui/runs"): lambda: self.ui_runs(L, t),
             ("POST", "/ack"): lambda: L.ack(t, d["id"]),
             ("POST", "/transition"): lambda: L.transition(t, d["target"], d.get("payload"), d.get("key")),
@@ -1292,6 +1629,10 @@ class Handler(BaseHTTPRequestHandler):
         fn = routes.get((method, path))
         if fn is None and method == "GET" and path.startswith("/inbox/"):
             fn = lambda: L.item(t, int(path[len("/inbox/"):]))  # ValueError -> 400
+        if fn is None and path.startswith("/tickets/"):
+            ticket_id = path[len("/tickets/"):]
+            fn = ((lambda: L.ticket(t, ticket_id)) if method == "GET" else
+                  (lambda: L.update_ticket(t, ticket_id, *self.ticket_request(d))))
         if fn is None and method == "GET" and path.startswith("/ui/runs/"):
             run_id = path[len("/ui/runs/"):]
             reveal = "reveal=1" in query.split("&")
@@ -1299,6 +1640,19 @@ class Handler(BaseHTTPRequestHandler):
         if fn is None:
             return self.send(404, {"error": "not found"})
         self.send(200, fn())
+
+    @staticmethod
+    def status_filter(query):
+        """?status=S -> S; None without the parameter. A repeated parameter stays a list, which the ledger refuses."""
+        values = parse_qs(query, keep_blank_values=True).get("status")
+        return values[0] if values and len(values) == 1 else values
+
+    @staticmethod
+    def ticket_request(d):
+        """(fields, key). A body that is not an object is passed on: the ledger refuses it after auth and role."""
+        if not isinstance(d, dict):
+            return d, None
+        return {k: v for k, v in d.items() if k != "key"}, d.get("key")
 
     def ui_runs(self, L, t):
         """GET /ui/runs: admin token -> every run; observer or role token -> only its own run."""

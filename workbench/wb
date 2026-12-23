@@ -12,6 +12,15 @@ Commands (all print JSON on stdout; errors go to stderr with exit 1):
   wb submit TARGET --json PAYLOAD --key K     (TARGET: acceptance_frozen, candidate_ready, evidence_ready, verdict,
       human_decision: V only, runs with human_gate; only after the human answered in V's TUI)
   wb contract                                  current step contract (markdown + sha256) from `wb next`; {"contract": null} if none
+Shared area (docs/guides/shared-area.md):
+  wb record task                               the run's task, state and event history (no payloads, no chat)
+  wb record experiments                        one record per attempt: plan, change, evidence, verdict, decision
+  wb ticket list [--status S] | wb ticket show ID       tickets you may see; show adds the history
+  wb ticket new --title T --body T --source S --severity S --owner E|V [--visibility V] [--attempt N] --key K
+      source: task, experiment, review, human, other; severity: low, medium, high, critical; visibility: shared or
+      v_only (hidden from E; the default for V and human). Holdout details belong in v_only tickets only.
+  wb ticket update ID [--status S] [--note T] --key K   status: open, in_progress, resolved, closed (the last two
+      need --note); --note alone is a comment. Ticket keys may not start with item-.
 Workflow runs (flywheel-v1, run.workflow set):
   wb submit-plan --attempt N --hypothesis T --approach T --verification T [--changes T] [--evidence-seq N] --key K
       E posts plan_ready before each candidate; --changes is required when N > 1; --evidence-seq must equal the
@@ -22,11 +31,12 @@ Code runs (run.kind == "code"):
   wb submit-patch DIR --key K [--attempt N]   `git diff` vs that commit (new files included) -> candidate_ready
 The token is never printed. Keys make retries safe: the same key returns the original result.
 """
-import argparse, json, os, subprocess, sys
+import argparse, json, os, re, subprocess, sys
 sys.dont_write_bytecode = True  # wb is run via its shebang too; keep the workbench dir free of __pycache__
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import codetask
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 
@@ -136,6 +146,27 @@ def submit_patch(src, key, attempt, approach=None):
             "mode_changes": sum(line.startswith("new mode ") for line in patch.splitlines())}
 
 
+def url_part(text):
+    """Percent-encode an argument for a URL, undecodable argv bytes included; the server judges the value."""
+    return quote(text, safe="", errors="surrogateescape")
+
+
+def number_or_text(text):
+    return int(text) if re.fullmatch(r"-?[0-9]{1,18}", text) else text  # the server refuses anything but an integer
+
+
+def ticket(args):
+    if args.action == "list":
+        return request("GET", "/tickets" if args.status is None else "/tickets?status=" + url_part(args.status))
+    if args.action == "show":
+        return request("GET", "/tickets/" + url_part(args.id))
+    names = (("title", "body", "source", "severity", "owner", "visibility", "attempt") if args.action == "new"
+             else ("status", "note"))
+    data = {n: getattr(args, n) for n in names if getattr(args, n) is not None}
+    path = "/tickets" if args.action == "new" else "/tickets/" + url_part(args.id)
+    return request("POST", path, {**data, "key": args.key})
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="wb", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -173,6 +204,25 @@ def main(argv=None):
     sp.add_argument("--key", required=True)
     sp.add_argument("--attempt", type=int)
     sp.add_argument("--approach", help="public summary of this attempt (max 2048 bytes)")
+    rc = sub.add_parser("record").add_subparsers(dest="record", required=True)
+    rc.add_parser("task")
+    rc.add_parser("experiments")
+    tk = sub.add_parser("ticket").add_subparsers(dest="action", required=True)
+    tl = tk.add_parser("list")
+    tl.add_argument("--status")
+    ts = tk.add_parser("show")
+    ts.add_argument("id")
+    tn = tk.add_parser("new")
+    for name in ("title", "body", "source", "severity", "owner"):
+        tn.add_argument("--" + name, required=True)
+    tn.add_argument("--visibility")
+    tn.add_argument("--attempt", type=number_or_text)
+    tn.add_argument("--key", required=True)
+    tu = tk.add_parser("update")
+    tu.add_argument("id")
+    tu.add_argument("--status")
+    tu.add_argument("--note")
+    tu.add_argument("--key", required=True)
     args = ap.parse_args(argv)
 
     if args.cmd == "whoami":
@@ -195,6 +245,10 @@ def main(argv=None):
         emit(request("POST", "/ack", {"id": args.id}))
     elif args.cmd == "say":
         emit(request("POST", "/say", {"text": args.text, "key": args.key}))
+    elif args.cmd == "record":
+        emit(request("GET", f"/records/{args.record}"))
+    elif args.cmd == "ticket":
+        emit(ticket(args))
     elif args.cmd == "repo":
         emit(request("GET", "/repo"))
     elif args.cmd == "contract":
