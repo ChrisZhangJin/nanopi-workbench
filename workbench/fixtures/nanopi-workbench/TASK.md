@@ -52,7 +52,7 @@ workbench/testdata/  workbench/tests_ui/
 ### 3. 回归证据
 
 - 条件模式下冻结验收时，服务端在基线上收集 `regression` 的测试数并记入公开验收（`regression: {files, collected}`）。收集失败或为 0 时同现有规则拒绝冻结；没有 docker 时同现有规则记为静态模式，静态模式永远不能自动采纳。
-- Runner 对条件运行多跑一个套件 `regression`：在打过补丁的仓库中、与其他套件相同的隔离设置下执行 `python -m unittest <模块名…>`。`evidence_ready.suites` 此时必须恰为 `public`、`holdout`、`regression`；人工运行仍恰为前两个。
+- Runner 对条件运行多跑一个套件 `regression`：在打过补丁的仓库中、与其他套件相同的隔离设置下执行 `python -m unittest <模块名…>`。Runner 应提交 `public`、`holdout`、`regression` 三个套件。条件运行的 `evidence_ready.suites` 缺 `regression` 时仍接收，判定时按 `regression_missing` 交给人；其他缺失或多余的套件名照现有规则拒绝。人工运行仍恰为前两个。
 - `runner_code.verdict` 的规则不变（所有套件都须通过）。E 看到的 `regression` 与 `public` 同等过滤。
 
 ### 4. 判定时的检查
@@ -170,7 +170,7 @@ workbench/testdata/  workbench/tests_ui/
 | A04 | 受保护路径写进 `allow`；`allow=["workbench/"]` | 400 `policy_allows_protected`；不建运行 |
 | A05 | toy、无门禁或 v1 运行带策略；缺 `regression` | 400 `policy_unsupported_run`；400 `policy_invalid` |
 | A06 | E、V 的 payload 带 `policy` 或 `adopt_policy` | 400 `policy_field_forbidden`；状态不变 |
-| A07 | 依次只破坏一项：`acceptance_sha256.holdout` 不符、holdout 失败、skip 1 个、超时、`run` 少 1；另提交缺 `regression` 套件的证据 | 前几项 `manual` 且 `checks` 含对应码；缺套件的证据 400，状态不变 |
+| A07 | 依次只破坏一项：`acceptance_sha256.holdout` 不符、holdout 失败、skip 1 个、超时、`run` 少 1；缺 `regression` 套件 | 均为 `manual`（`awaiting_decision`），`checks` 含对应码 |
 | A08 | `high` 的 `v_only` 问题单处于 `open` 或 `resolved`；`closed` 后再建另一合格运行 | 前者 `open_severe_issue`；后者采纳 |
 | A09 | 补丁改 `workbench/workbench.py`、`allow` 外文件、删除文件 | `protected_path`、`path_not_allowed`、`unsafe_change` |
 | A10 | 策略或 verdict 带 `manual_checks`；证据缺字段 | `manual_check_required`；`policy_error` 或对应码，绝不 500 |
