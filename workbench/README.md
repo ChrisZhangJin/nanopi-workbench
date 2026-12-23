@@ -194,6 +194,27 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 
 `wb-start.sh` (and `resident_setup.py --workflow auto`) picks the workflow in this order: `WB_WORKFLOW`, then `"workflow"` in the fixture's `fixture.json`, then `flywheel-v1`. A name not registered in `workbench.WORKFLOWS` is refused before anything starts. `fixtures/nanopi-workbench` selects `flywheel-v2`.
 
+## Conditional adoption, human actions and audit
+
+**Policy (opt-in, frozen at creation).** Only the admin token can set it: `POST /runs` with `"adopt_policy"` (`resident_setup.py --adopt-policy FILE`), for `kind: code`, `workflow: flywheel-v2`, `human_gate: v_relay` runs:
+
+```json
+{"mode": "conditional", "allow": ["workbench/README.md", "workbench/docs/"],
+ "regression": ["workbench/test_dashboard.py"], "manual_checks": []}
+```
+
+`allow` holds file paths or `dir/` prefixes and may not cover protected paths (server, runner, page, tests, `workflow/`, fixtures and the like; `PROTECTED_PATHS`). The runner also runs the `regression` suite. When V's verdict would reach `awaiting_decision`, the server checks the evidence, open severe tickets, the patch's paths and change types, manual checks and earlier human actions itself. Only if every check passes does it record `adopted` (actor `policy`, no human reply); otherwise the human decides, exactly as without a policy. Without a policy nothing is ever adopted automatically. Adoption is only a ledger record: nothing is applied, merged, committed or pushed.
+
+**Human actions** (V relays them with `wb submit human_decision`, always with the human's own words in `human_reply` and the current `candidate_sha256`):
+
+- `defer` (needs `reason`) parks the decision in `decision_deferred`, with no deadline; `resume` brings it back. A deferred run can be rejected but not adopted.
+- `supplement` with `mode: "rerun"` has the runner rerun the same candidate against the frozen acceptance (`supplement_running`, `supplement_evidence`; at most 3 per candidate). While it runs, or if the latest rerun did not pass (every suite ok, exit 0, no failures, errors or timeout, and the frozen test count run; skipped tests alone do not fail it), adoption is refused.
+- `supplement` with `mode: "note"` (needs `reason`) records a manual check result; it is not test evidence.
+
+History is append-only, and none of these actions changes the candidate count or the original verdict.
+
+**Audit (read-only).** `GET /ui/runs/<id>/audit[?reveal=1]` (admin, or this run's observer) returns the frozen `policy`, its `evaluation` (`adopted` or `manual`) and the decision `actions`, each with `decided_by` `policy`, `human_relayed` or `runner`. Failed check codes and free text (`reason`, `human_reply`, `mode`) appear only with `reveal=1`; E sees none of them anywhere. The dashboard shows it under 轮次记录 as 采纳审计.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.

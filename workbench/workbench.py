@@ -10,7 +10,7 @@ from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
 import render
 import runner_code
-from codetask import PatchError
+from codetask import PROTECTED_PATHS, PatchError, PolicyError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
@@ -38,12 +38,30 @@ RULES = {
     "evidence_ready": (("candidate_ready",), "runner", "submit_evidence"),
     "verdict": (("evidence_ready",), "V", "submit_verdict"),
     # gated code runs only: V relays what the human answered in V's TUI. The server cannot verify the human.
-    "human_decision": (("awaiting_decision",), "V", "relay_human_decision"),
+    "human_decision": (("awaiting_decision", "decision_deferred", "supplement_running"), "V",
+                       "relay_human_decision"),
 }
+# later additions, kept out of RULES (the base transition set)
+SUPPLEMENT_RULES = {"supplement_evidence": (("supplement_running",), "runner", "submit_evidence")}
+# decisions each waiting state accepts
+DECISIONS = {"awaiting_decision": ("adopt", "reject", "defer", "supplement"),
+             "decision_deferred": ("resume", "reject"), "supplement_running": ("reject",)}
+RERUN_LIMIT = 3  # per candidate
 HUMAN_GATES = ("v_relay",)
 RELAY_SCOPE = "relay_human_decision"
 RELAY_LABEL = "由 V 转述的人工决定（服务器无法核实是否出自本人）"
 DECISION_EVENTS = ("adopted", "rejected", "decision_rejected")
+# events that only a human decision produces: any of them in a run rules out a later automatic adoption
+HUMAN_EVENTS = DECISION_EVENTS + ("decision_deferred", "decision_resumed", "supplement_requested",
+                                  "supplement_ready")
+# failure codes of the adoption checks, in the order they are reported
+POLICY_CHECKS = ("verdict_not_pass", "evidence_mismatch", "evidence_not_ok", "public_failed", "holdout_failed",
+                 "regression_missing", "regression_failed", "skipped_tests", "timed_out", "open_severe_issue",
+                 "protected_path", "path_not_allowed", "unsafe_change", "manual_check_required",
+                 "prior_human_action", "policy_error")
+ADOPT_LABEL = "策略自动记录的采纳（无人审核；未应用、未合并、未推送）"
+# transition payload keys refused in conditional runs: no role may set or widen a policy
+POLICY_FIELDS = ("adopt_policy", "policy")
 # payload hints returned by /next (short, for agents); {n} is the next attempt number
 HINTS = {
     "acceptance_frozen": '{"public":{...},"private":{...}}',
@@ -61,9 +79,13 @@ CODE_HINTS = {
     "verdict": '{"verdict":"pass"|"fail","reasons":[...]}  (pass_rule: every suite exit_code 0)',
     "plan_ready": '{"attempt":{n},"plan":{"hypothesis":S,"approach":S,"verification":S,"changes":S},"evidence_seq":INT}'
                   '  (changes and evidence_seq required when attempt > 1)',
-    "human_decision": '{"decision":"adopt"|"reject","reason":"驳回时必填","human_reply":"人的原话",'
+    "human_decision": '{"decision":"adopt"|"reject"|"defer"|"supplement","mode":"仅 supplement：rerun|note",'
+                      '"reason":"reject、defer、note 时必填","human_reply":"人的原话",'
                       '"candidate_sha256":"{sha}"}  (仅在人于本 TUI 中回答之后提交)',
+    "supplement_evidence": 'same payload as evidence_ready: rerun the current candidate against the frozen acceptance',
 }
+DEFERRED_HINT = ('{"decision":"resume"|"reject","reason":"reject 时必填","human_reply":"人的原话",'
+                 '"candidate_sha256":"{sha}"}  (暂缓中：等人开口，不得自行恢复)')
 SUITES = ("public", "holdout")
 # bounded Lark retries per handoff notice (exponential backoff from 60 s); after that it stays `failed`, visible
 HANDOFF_MAX_TRIES = 5
@@ -77,7 +99,8 @@ E_SUITE_FIELDS = ("status", "exit_code", "run", "failures", "errors", "skipped",
 FEEDBACK_PUBLIC = ("exit_code", "run", "failures", "errors", "output_tail")
 # event kind -> role whose inbox receives the work item, written in the same commit as the event
 NEXT = {"task_submitted": "V", "acceptance_frozen": "E", "candidate_ready": "runner",
-        "evidence_ready": "V", "verdict_fail": "E", "plan_ready": "E", "decision_rejected": "E"}
+        "evidence_ready": "V", "verdict_fail": "E", "plan_ready": "E", "decision_rejected": "E",
+        "supplement_requested": "runner"}
 NO_INBOX = {"plan_ready"}  # no inbox item: E keeps its acceptance_frozen/verdict_fail item until its candidate
 PLAN_FIELDS = ("hypothesis", "approach", "verification", "changes")
 # (role, run state) -> workflow node whose contract is served by /next (workflow runs only)
@@ -104,10 +127,12 @@ MASKED = "[已屏蔽]"
 CONTENT_CAP = 262144
 FILE_FORMATS = {".py": "python", ".json": "json", ".diff": "diff", ".patch": "diff", ".md": "markdown"}
 
-# dashboard state machine, in display order: state -> (label, owner)
+# dashboard state machine, in display order: state -> (label, owner). The two new waiting states sit at their
+# ring nodes H and V3; the board lists a state or edge only when the run actually went through it.
 STATES = {"new": ("新建", "V"), "acceptance_frozen": ("验收已冻结", "E"), "plan_ready": ("方案已提交", "E"),
           "candidate_ready": ("候选已就绪", "runner"), "evidence_ready": ("证据已就绪", "V"),
           "verdict_fail": ("裁决未通过", "E"), "awaiting_decision": ("待人工决策", "human"),
+          "decision_deferred": ("已暂缓", "human"), "supplement_running": ("补充验证中", "runner"),
           "adopted": ("已采纳", None), "rejected": ("已驳回", None), "decision_rejected": ("人工驳回，E 重试", "E")}
 # (from, to, actor, needs workflow: True/False/None=either, needs human_gate), in display order
 STATE_EDGES = (("new", "acceptance_frozen", "V", None, False),
@@ -122,6 +147,15 @@ STATE_EDGES = (("new", "acceptance_frozen", "V", None, False),
                ("awaiting_decision", "adopted", "V", None, True),
                ("awaiting_decision", "rejected", "V", None, True),
                ("awaiting_decision", "decision_rejected", "V", None, True),
+               ("awaiting_decision", "decision_deferred", "V", None, True),
+               ("awaiting_decision", "supplement_running", "V", None, True),
+               ("decision_deferred", "awaiting_decision", "V", None, True),
+               ("supplement_running", "awaiting_decision", "runner", None, True),
+               ("awaiting_decision", "awaiting_decision", "V", None, True),  # supplement note
+               ("decision_deferred", "rejected", "V", None, True),
+               ("decision_deferred", "decision_rejected", "V", None, True),
+               ("supplement_running", "rejected", "V", None, True),
+               ("supplement_running", "decision_rejected", "V", None, True),
                ("decision_rejected", "plan_ready", "E", True, True),
                ("decision_rejected", "candidate_ready", "E", False, True))
 
@@ -412,6 +446,8 @@ class Ledger:
             self.db.execute("ALTER TABLE runs ADD COLUMN workflow TEXT")
         if "human_gate" not in run_cols:  # pre-gate DBs: NULL = awaiting_decision stays terminal
             self.db.execute("ALTER TABLE runs ADD COLUMN human_gate TEXT")
+        if "adopt_policy" not in run_cols:  # NULL = every decision is the human's
+            self.db.execute("ALTER TABLE runs ADD COLUMN adopt_policy TEXT")
         if "created" not in [c[1] for c in self.db.execute("PRAGMA table_info(handoff_outbox)")]:
             # pre-diagnostics outbox rows get created=0 and are never shown as a time (no backfill is sent)
             self.db.execute("ALTER TABLE handoff_outbox ADD COLUMN created REAL NOT NULL DEFAULT 0")
@@ -494,13 +530,15 @@ class Ledger:
                 payload = {"verdict": payload.get("verdict"), **payload["for_e"]}  # V's free text is not forwarded
             elif e["kind"] in DECISION_EVENTS:  # E gets the reason; the verbatim reply is not forwarded
                 payload = {k: v for k, v in payload.items() if k != "human_reply"}
+            elif e["kind"] in HUMAN_EVENTS:  # defer/resume/supplement: no reason, reply or rerun results
+                payload = {k: payload[k] for k in ("decision", "mode", "candidate_sha256", "attempt") if k in payload}
         return {"seq": e["seq"], "kind": e["kind"], "actor": e["actor"], "payload": payload, "at": e["at"]}
 
     @staticmethod
     def _suite_for_e(name, suite):
         """Whitelist: public suite details; holdout only pass/fail and counts (no names, output or hashes)."""
         suite = suite if isinstance(suite, dict) else {}
-        if name == "public":
+        if name in ("public", "regression"):
             return {k: suite[k] for k in E_SUITE_FIELDS if k in suite}
         num = lambda k: suite.get(k) if type(suite.get(k)) is int else 0
         return {"passed": suite.get("status") == "ok" and suite.get("exit_code") == 0 and num("run") > 0,
@@ -509,7 +547,8 @@ class Ledger:
     def _evidence_for_e(self, payload):
         suites = payload.get("suites") or {}
         out = {k: payload[k] for k in ("status", "reason", "candidate_sha256", "attempt", "isolation") if k in payload}
-        out["suites"] = {n: self._suite_for_e(n, suites.get(n)) for n in SUITES}
+        names = SUITES + (("regression",) if "regression" in suites else ())  # conditional runs only
+        out["suites"] = {n: self._suite_for_e(n, suites.get(n)) for n in names}
         return out
 
     @staticmethod
@@ -525,6 +564,9 @@ class Ledger:
         }
         if "reason" in pub:
             out["suites"]["public"]["reason"] = pub["reason"]
+        if "regression" in suites:  # conditional runs: filtered like the public suite
+            reg = suites["regression"] if isinstance(suites["regression"], dict) else {}
+            out["suites"]["regression"] = {k: reg[k] for k in FEEDBACK_PUBLIC + ("reason",) if k in reg}
         return out
 
     @staticmethod
@@ -554,11 +596,13 @@ class Ledger:
             out["human_gate"] = r["human_gate"]
         return out
 
-    def create(self, task, max_candidates=2, kind="toy", fixture=None, workflow=None, human_gate=None):
+    def create(self, task, max_candidates=2, kind="toy", fixture=None, workflow=None, human_gate=None,
+               adopt_policy=None):
         """Admin action: new run, one token per role, one watch token per agent role, V's first work item in the
         same commit. kind "code" loads fixtures/<fixture>: base repo snapshot (capped, sha256) + TASK.md.
         workflow (code runs only) freezes {id, version, sha256} of the registry and contracts at creation.
-        human_gate="v_relay" (code runs only): awaiting_decision is not terminal; V relays the human's decision."""
+        human_gate="v_relay" (code runs only): awaiting_decision is not terminal; V relays the human's decision.
+        adopt_policy (kind code, flywheel-v2, v_relay only) is validated and frozen here; nothing changes it later."""
         if type(max_candidates) is not int or max_candidates < 1:
             raise WBError(400, "max_candidates must be a positive int")
         spec = None
@@ -570,6 +614,9 @@ class Ledger:
             task = spec["task"]
         elif kind != "toy":
             raise WBError(400, "kind must be toy or code")
+        if adopt_policy is not None and (kind != "code" or workflow != "flywheel-v2" or human_gate != "v_relay"):
+            raise WBError(400, "policy_unsupported_run: adopt_policy needs a code run with workflow "
+                               "flywheel-v2 and human_gate v_relay")
         frozen = None
         if workflow is not None:
             if kind != "code":
@@ -581,6 +628,14 @@ class Ledger:
                 raise WBError(400, 'human_gate 只支持 "v_relay"')
             if kind != "code":
                 raise WBError(400, "human_gate 只支持 code run")
+        policy = None
+        if adopt_policy is not None:
+            try:
+                python_path = runner_code.settings(spec.get("runner"))["python_path"]
+                policy = json.dumps(codetask.normalize_policy(adopt_policy, spec["files"], python_path),
+                                    sort_keys=True)
+            except PolicyError as e:
+                raise WBError(400, f"{e.code}: {e}")
         if not isinstance(task, str) or not task:
             raise WBError(400, "task must be a non-empty string")
         run = uuid.uuid4().hex[:12]
@@ -589,10 +644,10 @@ class Ledger:
         observer = uuid.uuid4().hex
         with self.lock:
             try:
-                self.db.execute("INSERT INTO runs(id,task,state,max_candidates,created,kind,spec,workflow,human_gate) "
-                                "VALUES(?,?,?,?,?,?,?,?,?)", (run, task, "new", max_candidates, time.time(), kind,
+                self.db.execute("INSERT INTO runs(id,task,state,max_candidates,created,kind,spec,workflow,human_gate,"
+                                "adopt_policy) VALUES(?,?,?,?,?,?,?,?,?,?)", (run, task, "new", max_candidates, time.time(), kind,
                                                            None if spec is None else json.dumps(spec, sort_keys=True),
-                                                           frozen, human_gate))
+                                                           frozen, human_gate, policy))
                 for kind, toks in (("role", tokens), ("watch", watch), ("observer", {"observer": observer})):
                     for role, tok in toks.items():
                         self.db.execute("INSERT INTO tokens(token,run_id,role,kind) VALUES(?,?,?,?)",
@@ -715,12 +770,14 @@ class Ledger:
                     out["more_work"] = sum(not r["info"] for r in rows) - 1
                     hints = CODE_HINTS if row["kind"] == "code" else HINTS
                     cand = self._last_event(run, "candidate_ready")[1] or {}
+                    if row["state"] == "decision_deferred":
+                        hints = {**hints, "human_decision": DEFERRED_HINT}
                     out["submit"] = [{"target": t, "payload": hints[t].replace("{n}", str(row["candidates"] + 1))
                                       .replace("{sha}", str(cand.get("sha256")))}
-                                     for t, (sources, who, scope) in RULES.items()
+                                     for t, (sources, who, scope) in {**RULES, **SUPPLEMENT_RULES}.items()
                                      if who == role and can(scopes, scope) and row["state"] in sources
                                      and self._gate(row, t)]
-                    if work["kind"] == "awaiting_decision" and row["state"] == "awaiting_decision":
+                    if work["kind"] in ("awaiting_decision", "decision_deferred") and row["state"] == work["kind"]:
                         out["decision"] = self._decision_brief(run, row)
                 if row["workflow"] is not None:
                     out["contract"] = self._contract_for(row, role)
@@ -742,6 +799,8 @@ class Ledger:
                     raise WBError(404, "no such inbox item")
                 if r["kind"] == "awaiting_decision" and self._row(run)["state"] == "awaiting_decision":
                     raise WBError(400, "人工决定尚未提交，不能 ack：请等人在 TUI 中回答后提交 human_decision")
+                if r["kind"] == "decision_deferred" and self._row(run)["state"] == "decision_deferred":
+                    raise WBError(400, "决定已暂缓，不能 ack：请结束本回合，等人要求恢复或驳回")
                 self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (item_id,))
                 self.db.commit()
                 self._touch(run, role, "ack", item_id)
@@ -757,8 +816,8 @@ class Ledger:
         if m:
             # a pending decision item is only closed by human_decision, whatever key an earlier submit used
             self.db.execute("UPDATE inbox SET acked=1 WHERE id=? AND run_id=? AND role=? AND info=0 AND NOT "
-                            "(kind='awaiting_decision' AND (SELECT state FROM runs WHERE id=inbox.run_id)"
-                            "='awaiting_decision')", (int(m.group(1)), run, role))
+                            "(kind IN ('awaiting_decision','decision_deferred') AND "
+                            "(SELECT state FROM runs WHERE id=inbox.run_id)=inbox.kind)", (int(m.group(1)), run, role))
 
     def _reconcile_receipts(self, run, role):
         """Heal a crash between a submit commit and its ack (and DBs written before receipts were atomic): an unacked
@@ -788,18 +847,25 @@ class Ledger:
         with self.lock:
             try:
                 run, role, scopes = self._auth(token, mutating=True)
-                if target not in RULES:
+                if target not in RULES and target not in SUPPLEMENT_RULES:
                     raise WBError(400, f"unknown transition {target}")
                 fingerprint = json.dumps([target, payload], sort_keys=True)
                 prior = self._replay(run, role, key, fingerprint)
                 if prior is not None:
                     return prior
                 row = self._row(run)
-                sources, allowed, scope = RULES[target]
+                if row["adopt_policy"] is not None and any(k in payload for k in POLICY_FIELDS):
+                    raise WBError(400, "policy_field_forbidden: a transition may not carry adopt_policy or policy")
+                sources, allowed, scope = {**RULES, **SUPPLEMENT_RULES}[target]
                 if target == "human_decision" and role == allowed and not row["human_gate"]:
                     raise WBError(403, "本 run 未开启 human_gate，不接受 human_decision")
                 if role != allowed or not can(scopes, scope):
                     raise WBError(403, f"{role} may not post {target}")
+                if target == "human_decision" and payload.get("decision") == "adopt":  # before the generic check
+                    if row["state"] == "decision_deferred":
+                        raise WBError(409, "decision_deferred: 决定已暂缓，须先恢复（resume）才能采纳")
+                    if row["state"] == "supplement_running":
+                        raise WBError(409, "supplement_pending: 补充验证进行中，结果返回前不能采纳")
                 if row["state"] not in sources:
                     raise WBError(400, f"invalid transition {row['state']} -> {target}")
                 wf = row["workflow"] is not None
@@ -828,7 +894,11 @@ class Ledger:
                 state, cands = target, row["candidates"]
                 public, private = row["acceptance_public"], row["acceptance_private"]
                 stored = payload  # what the event records; code runs normalize it
-                if row["kind"] == "code" and target not in ("plan_ready", "human_decision"):
+                event = None  # event kind, when it differs from the new state's name
+                if target == "supplement_evidence":
+                    state, event = "awaiting_decision", "supplement_ready"
+                    stored = self._supplement_payload(run, row, payload, public, private)
+                elif row["kind"] == "code" and target not in ("plan_ready", "human_decision"):
                     stored, public, private = self._code_payload(run, row, target, payload, public, private,
                                                                  precomputed)
                     if target == "candidate_ready":
@@ -837,7 +907,7 @@ class Ledger:
                         state = ("verdict_fail" if payload["verdict"] == "fail" and cands < row["max_candidates"]
                                  else "awaiting_decision")
                 elif target == "human_decision":
-                    state, stored = self._decide(run, row, payload)
+                    state, event, stored = self._decide(run, row, payload)
                 elif target == "acceptance_frozen":
                     if not isinstance(payload.get("public"), dict) or not isinstance(payload.get("private"), dict):
                         raise WBError(400, "acceptance needs public and private objects")
@@ -857,17 +927,34 @@ class Ledger:
                         state = "awaiting_decision"  # pass, or cap used up: human decides (terminal here)
                 if wf and target == "candidate_ready":  # the candidate event records the plan it implements
                     stored = {**stored, "plan": self._last_event(run, "plan_ready")[1]["plan"]}
+                adopt = None  # conditional runs: the server's own checks, in this transaction
+                if target == "verdict" and state == "awaiting_decision" and row["adopt_policy"] is not None:
+                    evaluation = self._evaluate_policy(run, row, payload)
+                    stored = {**stored, "policy": evaluation}
+                    if evaluation["outcome"] == "adopted":
+                        adopt = evaluation
                 self.db.execute("UPDATE runs SET state=?, candidates=?, acceptance_public=?, acceptance_private=? "
                                 "WHERE id=?", (state, cands, public, private, run))
-                seq = self._event(run, state, role, stored)
-                self._route(run, state, seq)
-                if state == "awaiting_decision" and row["human_gate"]:  # V asks the human in its TUI
+                event = event or state
+                seq = self._event(run, event, role, stored)
+                if target in ("human_decision", "supplement_evidence"):  # close the previous state's work item,
+                    self.db.execute(  # whatever key was used
+                        "UPDATE inbox SET acked=1 WHERE run_id=? AND info=0 AND ((role='V' AND kind IN "
+                        "('awaiting_decision','decision_deferred')) OR "
+                        "(role='runner' AND kind='supplement_requested'))", (run,))
+                self._route(run, event, seq)
+                if adopt:  # recorded after awaiting_decision; no decision item and no handoff notice
+                    state = "adopted"
+                    cand = self._last_event(run, "candidate_ready")[1]
+                    self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run))
+                    self._event(run, state, "policy", {
+                        "decision": "adopt", "decided_by": "policy", "policy_sha256": adopt["sha256"],
+                        "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+                        "evidence_seq": self._last_event(run, "evidence_ready")[0], "label": ADOPT_LABEL})
+                if state in ("awaiting_decision", "decision_deferred") and row["human_gate"]:  # V's TUI, the human
                     self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)",
                                     (run, "V", seq, state))
-                if target == "human_decision":  # decided: no decision item stays open, whatever the key was
-                    self.db.execute("UPDATE inbox SET acked=1 WHERE run_id=? AND role='V' AND kind='awaiting_decision'",
-                                    (run,))
-                if state == "awaiting_decision" and self.notifications:
+                if target == "verdict" and state == "awaiting_decision" and self.notifications:
                     verdict = payload["verdict"]
                     self.db.execute("INSERT INTO handoff_outbox(event_seq,run_id,verdict,attempts,reason,created) "
                                     "VALUES(?,?,?,?,?,?)",
@@ -883,39 +970,175 @@ class Ledger:
                 self.db.rollback()
                 raise
 
+    def _evaluate_policy(self, run, row, payload):
+        """The policy record of an awaiting_decision event: {sha256, outcome, checks}. Every check runs on the
+        ledger's own data; one that cannot run adds policy_error. Never raises, writes nothing."""
+        failed, sha = set(), None
+
+        def check(fn):
+            try:
+                fn()
+            except Exception:  # missing field, wrong type, git failure...: never adopt, never 500
+                failed.add("policy_error")
+
+        def flag(code, bad):
+            if bad:
+                failed.add(code)
+
+        def zero(value):
+            return type(value) is int and value == 0
+
+        try:
+            policy = json.loads(row["adopt_policy"])
+            sha = policy["sha256"]
+            if codetask.policy_sha256(policy) != sha:
+                failed.add("policy_error")
+            spec, public = json.loads(row["spec"]), json.loads(row["acceptance_public"])
+            private = json.loads(row["acceptance_private"])
+            cand_seq, cand = self._last_event(run, "candidate_ready")
+            ev_seq, ev = self._last_event(run, "evidence_ready")
+            suites = ev.get("suites") if isinstance(ev.get("suites"), dict) else {}
+            check(lambda: flag("verdict_not_pass", payload.get("verdict") != "pass"))
+
+            def evidence():
+                actor = self.db.execute("SELECT actor FROM events WHERE seq=?", (ev_seq,)).fetchone()["actor"]
+                acc = ev.get("acceptance_sha256")
+                acc = acc if isinstance(acc, dict) else {}
+                flag("evidence_mismatch", actor != "runner" or ev_seq <= cand_seq
+                     or ev.get("candidate_sha256") != cand["sha256"] or type(ev.get("attempt")) is not int
+                     or ev["attempt"] != cand["attempt"] or ev.get("base_sha256") != spec["sha256"]
+                     or acc.get("public") != public["sha256"] or acc.get("holdout") != private["sha256"])
+            check(evidence)
+            check(lambda: flag("evidence_not_ok", ev.get("status") != "ok" or public.get("discovery") != "docker"))
+
+            def passed(name, code, collected):
+                s = suites.get(name)
+                flag(code, not isinstance(s, dict) or s.get("status") != "ok"
+                     or not all(zero(s.get(k)) for k in ("exit_code", "failures", "errors"))
+                     or type(s.get("run")) is not int or s["run"] == 0 or s["run"] != collected())
+            check(lambda: passed("public", "public_failed", lambda: public["collected"]))
+            check(lambda: passed("holdout", "holdout_failed", lambda: public["holdout"]["collected"]))
+            if "regression" not in suites:
+                failed.add("regression_missing")
+            else:
+                check(lambda: passed("regression", "regression_failed", lambda: public["regression"]["collected"]))
+            for s in suites.values():
+                check(lambda: flag("skipped_tests", not zero(s.get("skipped"))))
+                check(lambda: flag("timed_out", s.get("timed_out") is not False))
+            check(lambda: flag("open_severe_issue", any(
+                t["severity"] in ("high", "critical") and t["status"] != "closed"
+                for t in self._visible_tickets(run, {"read_private"}).values())))
+
+            def change():
+                paths, unsafe = codetask.inspect_change(spec["files"], spec.get("exec", []), cand["patch"])
+                flag("protected_path", any(codetask.is_protected_path(p) for p in paths))
+                flag("path_not_allowed", any(not codetask.path_allowed(p, policy["allow"]) for p in paths))
+                flag("unsafe_change", unsafe)
+            check(change)
+            check(lambda: flag("manual_check_required",
+                               bool(policy["manual_checks"]) or bool(payload.get("manual_checks"))))
+            check(lambda: flag("prior_human_action", self.db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND actor<>'policy' AND kind IN (%s) LIMIT 1"
+                % ",".join("?" * len(HUMAN_EVENTS)), (run, *HUMAN_EVENTS)).fetchone() is not None))
+        except Exception:
+            failed.add("policy_error")
+        checks = [c for c in POLICY_CHECKS if c in failed]
+        return {"sha256": sha, "outcome": "manual" if checks else "adopted", "checks": checks}
+
     def _last_event(self, run, kind):
         e = self.db.execute("SELECT seq, payload FROM events WHERE run_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
                             (run, kind)).fetchone()
         return (e["seq"], json.loads(e["payload"])) if e else (None, None)
 
     def _decide(self, run, row, payload):
-        """Validate a relayed human decision. Returns (new state, event payload); writes nothing."""
+        """Validate a relayed human decision. Returns (new state, event kind or None, payload); writes nothing."""
+        decision = payload.get("decision")
         extra = set(payload) - {"decision", "reason", "human_reply", "candidate_sha256"}
+        if decision == "supplement":
+            extra -= {"mode"}
         if extra:
             raise WBError(400, f"human_decision 含多余字段 {sorted(extra)}")
-        decision, reply, reason = payload.get("decision"), payload.get("human_reply"), payload.get("reason", "")
-        if decision not in ("adopt", "reject"):
-            raise WBError(400, "decision 必须是 adopt 或 reject")
+        reply, reason, mode = payload.get("human_reply"), payload.get("reason", ""), payload.get("mode")
+        if decision not in ("adopt", "reject", "defer", "resume", "supplement"):
+            raise WBError(400, "decision 必须是 adopt、reject、defer、resume 或 supplement")
+        if decision not in DECISIONS[row["state"]]:
+            raise WBError(400, f"invalid transition {row['state']} -> human_decision {decision}")
+        if decision == "supplement" and mode not in ("rerun", "note"):
+            raise WBError(400, 'supplement 的 mode 必须是 "rerun" 或 "note"')
         if not isinstance(reply, str) or not reply.strip() or len(reply.encode()) > 4096:
             raise WBError(400, "human_reply 必须是人的原话（非空，最多 4096 字节）")
         if not isinstance(reason, str) or len(reason.encode()) > 2048:
             raise WBError(400, "reason 必须是字符串（最多 2048 字节）")
         if decision == "reject" and not reason.strip():
             raise WBError(400, "驳回必须给出 reason")
-        cand = self._last_event(run, "candidate_ready")[1]
+        if (decision == "defer" or mode == "note") and not reason.strip():
+            raise WBError(400, "暂缓和 note 型补充验证必须给出 reason")
+        cand_seq, cand = self._last_event(run, "candidate_ready")
         if payload.get("candidate_sha256") != cand["sha256"]:
             raise WBError(409, "candidate_sha256 与当前候选不一致（决定已过期或抄错）：请重新 wb next 并向人确认")
         verdict = self._last_event(run, "awaiting_decision")[1]
-        if decision == "adopt" and verdict.get("verdict") != "pass":
-            raise WBError(400, "最后一次判定不是 pass，不能采纳，只能驳回")
+        event = None
         if decision == "adopt":
+            if self._supplements(run, cand_seq)[1] is False:
+                raise WBError(409, "supplement_failed: 最近一次重跑未全部通过，不能采纳")
+            if verdict.get("verdict") != "pass":
+                raise WBError(400, "最后一次判定不是 pass，不能采纳，只能驳回")
             state = "adopted"  # terminal; nothing is applied or merged
-        else:
+        elif decision == "reject":
             state = "decision_rejected" if row["candidates"] < row["max_candidates"] else "rejected"
-        return state, {"decision": decision, "reason": reason, "human_reply": reply,
-                       "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
-                       "evidence_seq": self._last_event(run, "evidence_ready")[0],
-                       "relayed_by": "V", "human_verified": False, "label": RELAY_LABEL}
+        elif decision == "defer":
+            state = "decision_deferred"
+        elif decision == "resume":
+            state, event = "awaiting_decision", "decision_resumed"
+        elif mode == "note":
+            state, event = "awaiting_decision", "supplement_ready"
+        else:
+            if self._supplements(run, cand_seq)[0] >= RERUN_LIMIT:
+                raise WBError(400, f"supplement_limit: 每个候选最多 {RERUN_LIMIT} 次 rerun")
+            state, event = "supplement_running", "supplement_requested"
+        return state, event, {
+            "decision": decision, "reason": reason, "human_reply": reply,
+            **({"mode": mode} if decision == "supplement" else {}),
+            "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+            "evidence_seq": self._last_event(run, "evidence_ready")[0],
+            "relayed_by": "V", "human_verified": False, "label": RELAY_LABEL}
+
+    def _supplements(self, run, cand_seq):
+        """(reruns requested, whether the latest finished rerun passed or None) for the current candidate."""
+        used, passed = 0, None
+        for e in self.db.execute("SELECT kind,payload FROM events WHERE run_id=? AND seq>? AND kind IN "
+                                 "('supplement_requested','supplement_ready') ORDER BY seq", (run, cand_seq)):
+            p = json.loads(e["payload"])
+            if p.get("mode") == "rerun":
+                if e["kind"] == "supplement_requested":
+                    used += 1
+                else:
+                    passed = p.get("passed") is True
+        return used, passed
+
+    def _supplement_payload(self, run, row, payload, public, private):
+        """The supplement_ready payload of a rerun: evidence validated like evidence_ready, plus the server's own
+        `passed`. The original evidence and verdict stay as they are."""
+        ev = self._code_payload(run, row, "evidence_ready", payload, public, private)[0]
+        cand = self._last_event(run, "candidate_ready")[1]
+        acc = ev.get("acceptance_sha256")
+        acc = acc if isinstance(acc, dict) else {}
+        names = SUITES + (("regression",) if row["adopt_policy"] is not None else ())
+        frozen = json.loads(public)
+        collected = {"public": frozen.get("collected"), "holdout": (frozen.get("holdout") or {}).get("collected"),
+                     "regression": (frozen.get("regression") or {}).get("collected")}
+
+        def ok(name, s):  # static counts are estimates, so only docker collection fixes the number run
+            return (isinstance(s, dict) and s.get("status") == "ok" and s.get("timed_out") is False
+                    and all(type(s.get(k)) is int and s[k] == 0 for k in ("exit_code", "failures", "errors"))
+                    and type(s.get("run")) is int and s["run"] > 0
+                    and (frozen.get("discovery") != "docker" or s["run"] == collected[name]))
+        passed = (ev["status"] == "ok" and type(ev.get("attempt")) is int and ev["attempt"] == cand["attempt"]
+                  and ev.get("base_sha256") == json.loads(row["spec"])["sha256"]
+                  and acc.get("public") == frozen["sha256"]
+                  and acc.get("holdout") == json.loads(private)["sha256"]
+                  and all(n in ev["suites"] and ok(n, ev["suites"][n]) for n in names))
+        return {**ev, "attempt": cand["attempt"], "mode": "rerun", "passed": passed}  # views key by attempt
 
     def _decision_brief(self, run, row):
         """Everything V needs to summarize for the human, in the one `wb next` call (V may read it all)."""
@@ -923,12 +1146,22 @@ class Ledger:
         ev = self._last_event(run, "evidence_ready")[1]
         verdict = self._last_event(run, "awaiting_decision")[1]
         keys = ("status", "exit_code", "run", "failures", "errors")
-        return {"candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+        cand_seq = self._last_event(run, "candidate_ready")[0]
+        used, passed = self._supplements(run, cand_seq)
+        latest = self._last_event(run, "supplement_ready")[0]
+        latest = latest if (latest or 0) > cand_seq else None
+        extra = {}  # only once the human has asked for a supplement
+        if used or latest:
+            extra["supplement"] = {"reruns_used": used, "rerun_limit": RERUN_LIMIT, "latest_rerun_passed": passed,
+                                   "latest_seq": latest}
+        return {**extra,"candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
                 "max_candidates": row["max_candidates"], "paths": cand.get("paths"), "patch": cand.get("patch"),
                 "tests": {"status": ev.get("status"),
-                          "suites": {n: {k: s[k] for k in keys if k in s} for n, s in ev.get("suites", {}).items()}},
+                          "suites": {n: {k: s[k] for k in keys if k in s} for n, s in ev.get("suites", {}).items() if isinstance(s, dict)}},
                 "verdict": verdict.get("verdict"), "reasons": verdict.get("reasons"),
-                "summary": verdict.get("summary"), "adopt_allowed": verdict.get("verdict") == "pass"}
+                "summary": verdict.get("summary"),
+                "adopt_allowed": (verdict.get("verdict") == "pass" and passed is not False
+                                  and row["state"] == "awaiting_decision")}
 
     def _check_plan_ready(self, run, row, payload):
         """Workflow plan_ready: attempt = candidates + 1, bounded plan summaries, and for attempt > 1 `changes` plus
@@ -986,19 +1219,27 @@ class Ledger:
         if target != "acceptance_frozen":
             return None
         with self.lock:
-            r = self.db.execute("SELECT r.kind, r.spec, t.run_id FROM tokens t JOIN runs r ON r.id=t.run_id "
+            r = self.db.execute("SELECT r.kind, r.spec, r.adopt_policy, t.run_id FROM tokens t JOIN runs r ON r.id=t.run_id "
                                 "WHERE t.token=? AND t.kind='role'", (token or "",)).fetchone()
         if r is None or r["kind"] != "code" or not isinstance(payload, dict):
             return None
-        if not self._shape_ok(payload):
+        if not self._shape_ok(payload) or (r["adopt_policy"] is not None and any(k in payload for k in POLICY_FIELDS)):
             return None  # the locked path raises the 400 for a malformed acceptance
         try:
             pub, priv = codetask.normalize_acceptance(payload)
             spec = json.loads(r["spec"])
             return runner_code.discover(spec["files"], pub["files"], priv["files"],
-                                        exec_paths=spec.get("exec", ()), runner=spec.get("runner"))
+                                        exec_paths=spec.get("exec", ()), runner=spec.get("runner"),
+                                        **self._regression_kw(r))
         except PatchError as e:
             raise WBError(400, str(e))
+
+    @staticmethod
+    def _regression_kw(row):
+        """discover() arguments of a conditional run's regression suite; {} for a human run."""
+        if row["adopt_policy"] is None:
+            return {}
+        return {"regression": json.loads(row["adopt_policy"])["regression"]}
 
     @staticmethod
     def _shape_ok(payload):
@@ -1022,7 +1263,10 @@ class Ledger:
                 # freeze-time discovery on the BASE repo: every suite must import and collect >0 tests
                 disc = precomputed if precomputed is not None else runner_code.discover(
                     spec["files"], pub["files"], priv["files"],
-                    exec_paths=spec.get("exec", ()), runner=spec.get("runner"))
+                    exec_paths=spec.get("exec", ()), runner=spec.get("runner"), **self._regression_kw(row))
+                if "regression" in disc:
+                    pub["regression"] = {"files": self._regression_kw(row)["regression"],
+                                         "collected": disc["regression"]}
                 pub["discovery"] = disc["mode"]  # "docker" (dry collect in the runner's container) or "static" (ast)
                 pub["collected"] = disc["public"]
                 # holdout: summary only, no names; its collected count is visible to E as well
@@ -1058,7 +1302,10 @@ class Ledger:
                     raise WBError(400, "evidence does not reference the current candidate")
                 if payload.get("status") not in ("ok", "inconclusive", "patch_rejected"):
                     raise WBError(400, "status must be ok, inconclusive or patch_rejected")
-                if not isinstance(payload.get("suites"), dict) or set(payload["suites"]) != set(SUITES):
+                if row["adopt_policy"] is not None:  # a missing suite is accepted and judged by the policy checks
+                    if not isinstance(payload.get("suites"), dict) or set(payload["suites"]) - {*SUITES, "regression"}:
+                        raise WBError(400, "suites may only be public, holdout and regression")
+                elif not isinstance(payload.get("suites"), dict) or set(payload["suites"]) != set(SUITES):
                     raise WBError(400, "suites must have exactly public and holdout")
                 if len(json.dumps(payload)) > 64 * 1024:
                     raise WBError(400, "evidence exceeds 64 KiB")
@@ -1066,6 +1313,11 @@ class Ledger:
             if target == "verdict":
                 if payload.get("verdict") not in ("pass", "fail"):
                     raise WBError(400, "verdict must be pass or fail")
+                if row["adopt_policy"] is not None and "manual_checks" in payload:
+                    try:
+                        codetask.check_manual_checks(payload["manual_checks"])
+                    except PolicyError as e:
+                        raise WBError(400, f"{e.code}: {e}")
                 ev_seq, ev = self._last_event(run, "evidence_ready")
                 for_e = {"evidence_seq": ev_seq, **self._feedback_for_e(ev)}
                 if row["workflow"] is not None:  # public summary, shown to E and the observer
@@ -1181,7 +1433,11 @@ class Ledger:
                 out[-1]["verdict"] = {"seq": seq, "verdict": p.get("verdict"),
                                       "summary": for_e.get("summary")}
             elif kind in DECISION_EVENTS:
-                out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", "")}
+                if p.get("decided_by") == "policy":
+                    # the policy's own adoption: never a word, reason or decision by a human or by V
+                    out[-1]["decision"] = {"seq": seq, "outcome": "adopted", "reason": "", "decided_by": "policy"}
+                else:
+                    out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", "")}
         return out
 
     def _run_markers(self, run):
@@ -1189,7 +1445,8 @@ class Ledger:
         public, private = (json.loads(r[c]) if r[c] is not None else None
                            for c in ("acceptance_public", "acceptance_private"))
         return _holdout_markers(public, private, [json.loads(e["payload"]) for e in self.db.execute(
-            "SELECT payload FROM events WHERE run_id=? AND kind='evidence_ready' ORDER BY seq", (run,))])
+            "SELECT payload FROM events WHERE run_id=? AND kind IN ('evidence_ready','supplement_ready') "
+            "ORDER BY seq", (run,))])
 
     def _visible_tickets(self, run, scopes):
         """{id: ticket with history} in creation order, folded from ticket_events. Without read_private, v_only
@@ -1435,11 +1692,12 @@ class Ledger:
                 last_cand = src.get("attempt")
                 cands[last_cand] = (e, src)
             elif k == "evidence_ready":
-                last_ev = src.get("attempt") or last_cand
+                last_ev = src["attempt"] if type(src.get("attempt")) is int else last_cand
                 evs[last_ev] = (e, src)
             elif k in ("verdict_fail", "awaiting_decision"):
                 fe = src.get("for_e") if isinstance(src.get("for_e"), dict) else {}
-                verdicts[fe.get("attempt", last_ev)] = (e, src)
+                n = fe.get("attempt")  # stored as the runner sent it: may be anything
+                verdicts[n if type(n) is int else last_ev] = (e, src)
             elif k in DECISION_EVENTS:
                 decisions[src.get("attempt")] = (e, src)
         st, n_c, mx = r["state"], r["candidates"], r["max_candidates"]
@@ -1447,7 +1705,8 @@ class Ledger:
             "new": ("V2", "V", None), "acceptance_frozen": ("E2", "E", n_c + 1),
             "verdict_fail": ("E2", "E", n_c + 1), "decision_rejected": ("E2", "E", n_c + 1), "plan_ready": ("E3", "E", n_c + 1),
             "candidate_ready": ("V3", "runner", n_c), "evidence_ready": ("V4", "V", n_c),
-            "awaiting_decision": ("H", "human", n_c)}.get(st, (None, None, None))
+            "awaiting_decision": ("H", "human", n_c), "decision_deferred": ("H", "human", n_c),
+            "supplement_running": ("V3", "runner", n_c)}.get(st, (None, None, None))
         ids = set(plans) | set(cands) | set(evs) | set(verdicts)
         if st in ("new", "acceptance_frozen", "verdict_fail", "decision_rejected") and n_c < mx:
             ids.add(n_c + 1)  # the next attempt exists as soon as E has work for it
@@ -1491,11 +1750,16 @@ class Ledger:
                 steps["E4"] = steps["E5"] = {"status": "waiting"}
             if v is not None and v[0]["kind"] == "awaiting_decision":
                 steps["H"] = {"status": "ready" if here("H", a) else "done", "seq": v[0]["seq"],
-                               "at": v[0]["at"], "actor": v[0]["actor"], "summary": "待人工决策"}
+                               "at": v[0]["at"], "actor": v[0]["actor"],
+                               "summary": "已暂缓" if st == "decision_deferred" else "待人工决策"}
             else:
                 steps["H"] = {"status": "waiting"}
+            if st == "supplement_running" and a == cur_att:
+                steps["V3"], steps["H"] = {"status": "ready"}, {"status": "waiting"}
             d = decisions.get(a)
-            if d is not None:
+            if d is not None and d[0]["actor"] == "policy":
+                steps["H"] = {"status": "not_applicable"}
+            elif d is not None:
                 steps["H"] = {"status": "done", "seq": d[0]["seq"], "at": d[0]["at"], "actor": d[0]["actor"],
                               "summary": ("采纳" if d[1].get("decision") == "adopt" else "驳回") + "（由 V 转述）"}
                 if d[0]["kind"] == "decision_rejected":
@@ -1564,16 +1828,20 @@ class Ledger:
             if e["kind"] == "candidate_ready":
                 ev_attempt = src.get("attempt")
             elif e["kind"] == "evidence_ready":
-                ev_attempt = src.get("attempt") or attempt
+                ev_attempt = src["attempt"] if type(src.get("attempt")) is int else attempt
             elif e["kind"] in ("verdict_fail", "awaiting_decision"):
                 fe = src.get("for_e")
-                ev_attempt = fe.get("attempt") if isinstance(fe, dict) else None
-            elif e["kind"] in DECISION_EVENTS:
+                n = fe.get("attempt") if isinstance(fe, dict) else None
+                ev_attempt = n if type(n) is int else None
+            elif e["kind"] in HUMAN_EVENTS:
                 ev_attempt = src.get("attempt")
-                decisions.append({"seq": e["seq"], "at": e["at"], "actor": e["actor"], "attempt": ev_attempt,
-                                  "outcome": e["kind"],
-                                  **{k: src.get(k) for k in ("decision", "reason", "human_reply", "candidate_sha256",
-                                                             "relayed_by", "human_verified", "label")}})
+                # human decisions only: not the policy's adoption; defer/supplement text is served by /audit
+                if e["kind"] in DECISION_EVENTS and e["actor"] != "policy":
+                    decisions.append({"seq": e["seq"], "at": e["at"], "actor": e["actor"], "attempt": ev_attempt,
+                                      "outcome": e["kind"],
+                                      **{k: src.get(k) for k in ("decision", "reason", "human_reply",
+                                                                 "candidate_sha256", "relayed_by",
+                                                                 "human_verified", "label")}})
             timeline.append({"seq": e["seq"], "at": e["at"], "kind": e["kind"], "actor": e["actor"],
                              "next_owner": NEXT.get(e["kind"]), "attempt": ev_attempt,
                              "summary": ""})
@@ -1631,7 +1899,8 @@ class Ledger:
         if reveal and r["acceptance_private"] is not None:
             header["acceptance_private"] = json.loads(r["acceptance_private"])
         view = {"run": header, "roles": status, "timeline": timeline, "acceptance": acceptance,
-                "next_owner": NEXT.get(r["state"] if r["state"] != "new" else "task_submitted"),
+                "next_owner": NEXT.get({"new": "task_submitted", "supplement_running": "supplement_requested"}
+                                       .get(r["state"], r["state"])),
                 "candidates": candidates,
                 "evidence": evidence, "verdicts": verdicts, "chat": chat, "reveal": bool(reveal)}
         if r["human_gate"] is not None:  # gated runs only
@@ -1704,8 +1973,9 @@ class Ledger:
                     attempt, planned = attempt + 1, False
                 submitted = True
             prev = out[-1] if out else None
-            out.append({"seq": e["seq"], "from": prev and prev["to"],
-                        "to": "new" if kind == "task_submitted" else kind, "actor": e["actor"], "at": e["at"],
+            to = {"task_submitted": "new", "decision_resumed": "awaiting_decision",
+                  "supplement_ready": "awaiting_decision", "supplement_requested": "supplement_running"}.get(kind, kind)
+            out.append({"seq": e["seq"], "from": prev and prev["to"], "to": to, "actor": e["actor"], "at": e["at"],
                         "attempt": None if kind in ("task_submitted", "acceptance_frozen") else attempt or None,
                         "after_s": e["at"] - prev["at"] if prev else None,
                         "payload": payload if isinstance(payload, dict) else {}})
@@ -1768,6 +2038,8 @@ class Ledger:
         done = {}
         for t in ts:
             kind = t["to"]
+            if kind == "awaiting_decision" and "verdict" not in t["payload"]:
+                continue  # resumed or supplemented: the verdict node stays the original one
             key = {"new": "task", "acceptance_frozen": "acceptance", "plan_ready": "plan",
                    "candidate_ready": "candidate", "evidence_ready": "evidence", "verdict_fail": "verdict",
                    "awaiting_decision": "verdict"}.get(kind, "review" if kind in DECISION_EVENTS else None)
@@ -1778,18 +2050,19 @@ class Ledger:
             and row["candidates"] < row["max_candidates"]
         active = {"new": ("acceptance", None), "plan_ready": ("candidate", count),
                   "candidate_ready": ("evidence", count), "evidence_ready": ("verdict", count),
-                  "awaiting_decision": ("review", count)}.get(state)
+                  "awaiting_decision": ("review", count), "decision_deferred": ("review", count)}.get(state)
         if upcoming:
             active = ("plan" if wf else "candidate", count + 1)
         wanted = [("task", None), ("acceptance", None)]
         for a in range(1, count + 1 + upcoming):
             wanted += [(k, a) for k in (("plan",) if wf else ()) + ("candidate", "evidence", "verdict")
                        + (("review",) if a in reviewed else ())]
-        if state not in ("awaiting_decision", "adopted", "rejected"):
+        if state not in ("awaiting_decision", "decision_deferred", "supplement_running", "adopted", "rejected"):
             wanted.append(("review", None))
+        policy_adopt = state == "adopted" and any(t["to"] == "adopted" and t["actor"] == "policy" for t in ts)
         labels = {"task": ("任务提交", "V"), "acceptance": ("验收冻结", "V"), "plan": ("方案提交", "E"),
                   "candidate": ("候选提交", "E"), "evidence": ("测试证据", "runner"), "verdict": ("判定", "V"),
-                  "review": ("人工决定", "human")}
+                  "review": ("策略采纳", "policy") if policy_adopt else ("人工决定", "human")}
         out = []
         for key, a in wanted:
             node = {"key": key, "label": labels[key][0], "owner": labels[key][1], "attempt": a, "status": "pending",
@@ -1831,19 +2104,27 @@ class Ledger:
             "awaiting_decision": ("H", "H", "human", "人在 V 的 TUI 中决定" if gate else "人在 Workbench 之外决定", c,
                                   ("V4", "H"), [retry] if gate and left else []),
             "decision_rejected": (*redo, ("H", "E5"), then),
+            "decision_deferred": ("H", "H", "human", "暂缓中：等人开口后由 V 转述 resume 或 reject", c,
+                                  ("V4", "H"), []),
+            "supplement_running": ("V3", "V", "runner", "Runner 按冻结验收重跑当前候选", c, ("H", "V3"), ["H"]),
         }.get(state, (None, None, None, None, c, None, []))
         done = set()
         if any(t["to"] == "acceptance_frozen" for t in ts):
             done |= {"V1", "V2"}
         if attempt:
             nodes = {"plan_ready": "E2", "candidate_ready": "E3", "evidence_ready": "V3", "verdict_fail": "V4",
-                     "awaiting_decision": "V4", **dict.fromkeys(DECISION_EVENTS, "H")}
+                     "awaiting_decision": "V4",
+                     **dict.fromkeys(DECISION_EVENTS, "H")}
+            if any(t["to"] == "adopted" and t["actor"] == "policy" for t in ts):
+                nodes = {**nodes, "adopted": None}  # policy adoption: the review is the policy's, not H's
             done |= {nodes[t["to"]] for t in ts if t["attempt"] == attempt and t["to"] in nodes}
             before = [t["to"] for t in ts if t["attempt"] == attempt - 1]
             if before and before[-1] == "verdict_fail":
                 done |= {"V4", "E4", "E5"}
             elif before and before[-1] == "decision_rejected":
                 done |= {"H", "E4", "E5"}
+        if state == "supplement_running":
+            done.discard("V3")  # running again
         order = ("E1", "E2", "E3", "E4", "E5", "V1", "V2", "V3", "V4", "V5", "H", "X")
         return {"current": current, "ring": ring, "role": role, "waiting_for": waiting,
                 "since": ts[-1]["at"] if ts else row["created"], "attempt": attempt,
@@ -1859,9 +2140,13 @@ class Ledger:
             edges = []
             for a, b, actor, needs_wf, needs_gate in STATE_EDGES:
                 if needs_wf in (None, wf) and (gate or not needs_gate):
-                    hits = [t["at"] for t in ts if (t["from"], t["to"]) == (a, b)]
-                    edges.append({"from": a, "to": b, "actor": actor, "count": len(hits),
-                                  "last_at": hits[-1] if hits else None})
+                    hits = [t for t in ts if (t["from"], t["to"]) == (a, b)]
+                    # edges of the later waiting states (and the note self-loop) only once they happened
+                    if not hits and (a == b or {a, b} & {"decision_deferred", "supplement_running"}):
+                        continue
+                    edges.append({"from": a, "to": b,
+                                  "actor": "policy" if any(t["actor"] == "policy" for t in hits) else actor,
+                                  "count": len(hits), "last_at": hits[-1]["at"] if hits else None})
             used = {e[k] for e in edges for k in ("from", "to")}
             states = []
             for state, (label, owner) in STATES.items():
@@ -1879,6 +2164,34 @@ class Ledger:
             return {"now": now, "run": self._task_summary(row, ts, now), "states": states, "edges": edges,
                     "transitions": [{k: v for k, v in t.items() if k != "payload"} for t in ts],
                     "nodes": self._nodes(row, ts, now), "ring": self._ring(row, ts)}
+
+    def dashboard_audit(self, token, run_id, reveal):
+        """GET /ui/runs/<id>/audit?reveal=1: the frozen policy, its evaluation and the decision history. Read-only.
+        A whitelist: never suites, hashes of the acceptance or other rerun data; free text only with reveal."""
+        with self.lock:
+            row = self._viewed_row(token, run_id)
+            policy = evaluation = None
+            if row["adopt_policy"] is not None:  # human runs: a "policy" key in V's payload means nothing
+                frozen = json.loads(row["adopt_policy"])
+                policy = {**{k: frozen[k] for k in ("mode", "sha256", "allow", "regression")},
+                          "manual_checks_count": len(frozen["manual_checks"])}
+                seq, verdict = self._last_event(run_id, "awaiting_decision")
+                if seq is not None:
+                    found = verdict["policy"]
+                    evaluation = {"seq": seq, "outcome": found["outcome"],
+                                  "checks": found["checks"] if reveal else []}
+            actions = []
+            for e in self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE run_id=? AND kind IN (%s) "
+                                     "ORDER BY seq" % ",".join("?" * len(HUMAN_EVENTS)), (run_id, *HUMAN_EVENTS)):
+                p = json.loads(e["payload"])
+                by = ("policy" if e["actor"] == "policy" else
+                      "runner" if e["kind"] == "supplement_ready" and p.get("mode") == "rerun" else "human_relayed")
+                # a rerun's event is the runner's evidence: only its mode is ever copied out of it
+                keep = ("mode",) if by == "runner" else ("mode", "reason", "human_reply")
+                actions.append({"seq": e["seq"], "kind": e["kind"], "at": e["at"], "actor": e["actor"],
+                                "decided_by": by, **({k: p[k] for k in keep if k in p} if reveal else {})})
+            return {"run_id": run_id, "reveal": bool(reveal), "policy": policy, "evaluation": evaluation,
+                    "actions": actions}
 
     def dashboard_content(self, token, run_id, reveal):
         """GET /ui/runs/<id>/content?reveal=1. Filtered first (the two dashboard views), rendered afterwards."""
@@ -1940,7 +2253,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.admin_token or not hmac.compare_digest(t, self.admin_token):
                 raise WBError(401, "admin token required")
             return self.send(200, L.create(d.get("task"), d.get("max_candidates", 2), d.get("kind", "toy"),
-                                           d.get("fixture"), d.get("workflow"), d.get("human_gate")))
+                                           d.get("fixture"), d.get("workflow"), d.get("human_gate"),
+                                           d.get("adopt_policy")))
         routes = {
             ("GET", "/whoami"): lambda: L.whoami(t),
             ("GET", "/next"): lambda: L.next(t),  # GET with a side effect: acks pending chat items only
@@ -1970,12 +2284,13 @@ class Handler(BaseHTTPRequestHandler):
             run_id = path[len("/ui/runs/"):]
             reveal = "reveal=1" in query.split("&")
             fn = lambda: L.dashboard_detail(t, run_id, reveal)
-            part = re.fullmatch(r"([^/]*)/(board|shared|content)", run_id)
+            part = re.fullmatch(r"([^/]*)/(board|shared|content|audit)", run_id)
             if part:
                 rid, view = part.groups()
                 fn = {"board": lambda: L.dashboard_board(t, rid),
                       "shared": lambda: L.dashboard_shared(t, rid, reveal),
-                      "content": lambda: L.dashboard_content(t, rid, reveal)}[view]
+                      "content": lambda: L.dashboard_content(t, rid, reveal),
+                      "audit": lambda: L.dashboard_audit(t, rid, reveal)}[view]
         if fn is None:
             return self.send(404, {"error": "not found"})
         self.send(200, fn())

@@ -3,11 +3,14 @@
 
 Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $WB_HOST] [--fixture textstats]
                                      [--max-candidates 3] [--workflow flywheel-v1] [--model-e NAME] [--model-v NAME] [--nanopi-bin nanopi]
+                                     [--adopt-policy FILE]
   - starts workbench.py (or reuses --url with WB_ADMIN_TOKEN set) and creates one `code` run
     with human_gate=v_relay: the human answers adopt/reject in V's TUI and V records it (relayed, unverified)
   - --workflow flywheel-v1: the run follows the flywheel workflow (E plan_ready before each candidate, V strategy/
     criteria and a public verdict summary); the workflow name is printed in the summary
   - --workflow auto: $WB_WORKFLOW, else "workflow" in the fixture's fixture.json, else flywheel-v1 (what wb-start.sh uses)
+  - --adopt-policy FILE: JSON conditional adoption policy, frozen into the run at creation (needs
+    --workflow flywheel-v2; see README). Without it every decision is the human's
   - --host HOST: bind address of the started server AND the host used in WB_URL, the runner and the dashboard URL
     (default $WB_HOST, else 127.0.0.1). For LAN access pass the machine's concrete LAN IPv4 or hostname (plain, no scheme/port).
     0.0.0.0 is refused (clients cannot connect to it). A non-loopback host prints a warning: tokens travel in
@@ -197,6 +200,15 @@ def setup(args):
             sys.exit(str(e))
     if args.workflow and args.workflow not in WORKFLOWS:
         sys.exit(f"unknown workflow: {args.workflow} (known: {', '.join(WORKFLOWS)})")
+    policy = None
+    if args.adopt_policy:  # read before anything starts; the server validates the content
+        try:
+            with open(args.adopt_policy, encoding="utf-8") as f:
+                policy = json.load(f)
+        except (OSError, ValueError) as e:
+            sys.exit(f"--adopt-policy: {e}")
+        if policy is None or args.workflow != "flywheel-v2":
+            sys.exit("--adopt-policy needs a policy object and --workflow flywheel-v2")
     for d in ("env", "E", "V"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     os.chmod(os.path.join(root, "env"), 0o700)
@@ -223,6 +235,7 @@ def setup(args):
         created = call(base, "POST", "/runs",
                        {"kind": "code", "fixture": args.fixture, "max_candidates": args.max_candidates,
                         "human_gate": "v_relay",
+                        **({} if policy is None else {"adopt_policy": policy}),
                         **({"workflow": args.workflow} if args.workflow else {})}, token=admin)
         run_id, tokens, watch = created["run_id"], created["tokens"], created["watch_tokens"]
         observer = created["observer_token"]
@@ -354,6 +367,8 @@ def main(argv=None):
     ap.add_argument("--max-candidates", type=int, default=3)
     ap.add_argument("--workflow", default=None, help="opt-in workflow for the code run: a registered name (e.g. flywheel-v1), or auto "
                          "($WB_WORKFLOW, else the fixture's \"workflow\", else flywheel-v1); default: plain run")
+    ap.add_argument("--adopt-policy", default=None, metavar="FILE",
+                    help="JSON conditional adoption policy for the run (needs --workflow flywheel-v2)")
     ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
     ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
     ap.add_argument("--nanopi-bin", default="nanopi")

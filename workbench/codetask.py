@@ -4,7 +4,7 @@ File maps are {relative_path: utf-8 text}. Their sha256 is over a canonical JSON
 unified diffs, validated by static path checks plus `git apply --check` on a temp copy of the base snapshot.
 Nothing here executes candidate code: `git apply` only rewrites files.
 """
-import ast, hashlib, json, os, re, subprocess, tempfile
+import ast, hashlib, json, os, re, stat, subprocess, tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
@@ -28,6 +28,21 @@ GIT_ID = ["-c", "user.name=workbench", "-c", "user.email=workbench@localhost", "
 
 class PatchError(ValueError):
     pass
+
+
+class PolicyError(ValueError):
+    """A refused adoption policy; `code` is the public error code."""
+    def __init__(self, msg, code="policy_invalid"):
+        super().__init__(msg)
+        self.code = code
+
+
+# Never auto-adoptable, whatever a policy's `allow` says (see is_protected_path for the pattern rules)
+PROTECTED_PATHS = tuple("workbench/" + p for p in (
+    "workbench.py", "codetask.py", "runner_code.py", "worker.py", "resident_setup.py", "wb", "wb-start.sh",
+    "dashboard.html", "nanopi_e.py", "nanopi_pull.py", "nanopi_roles.py", "workflow/", "runner_image/",
+    "fixtures/", "skill/", "testdata/", "tests_ui/"))
+POLICY_KEYS = ("mode", "allow", "regression", "manual_checks")
 
 
 def sha256_text(text):
@@ -310,7 +325,26 @@ def normalize_acceptance(payload):
 
 
 _DIFF_HDR = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
-_FORBIDDEN_MODES = ("120000", "160000")  # symlinks, submodules
+
+
+def _patch_lines(patch):
+    """Lines as git sees them: broken at LF only (never at CR, form feed, U+2028, ...); a final CR is dropped."""
+    return [line.removesuffix("\r") for line in patch.split("\n")]
+
+
+def _check_mode(line):
+    """The octal mode ending a header line (None for an index line without one). git parses modes with strtoul and
+    tolerates more than this: anything but plain octal digits of a regular file is refused."""
+    parts = line.split(" ")
+    at = {"index": 2, "new": 2 if parts[1:2] == ["mode"] else 3, "old": 2, "deleted": 3}[parts[0]]
+    if len(parts) <= at and parts[0] == "index":
+        return None
+    text = " ".join(parts[at:])
+    if not re.fullmatch("[0-7]{1,12}", text):
+        raise PatchError(f"unsupported file mode in {line[:80]!r}")
+    if not stat.S_ISREG(int(text, 8)):
+        raise PatchError("symlink or submodule entries are not allowed")
+    return int(text, 8)
 
 
 def _is_test_path(path):
@@ -326,9 +360,12 @@ def patch_paths(patch):
     if len(patch.encode()) > PATCH_CAP:
         raise PatchError(f"patch exceeds cap {PATCH_CAP} bytes")
     paths = set()
-    headers = 0
-    for line in patch.splitlines():
-        if line.startswith("diff --git "):
+    headers, in_header = 0, False  # git reads mode lines only between "diff --git" and the first hunk
+    for line in _patch_lines(patch):
+        if line.startswith("@@"):
+            in_header = False
+        elif line.startswith("diff --git "):
+            in_header = True
             m = _DIFF_HDR.match(line)
             if not m:
                 raise PatchError(f"unsupported diff header {line[:80]!r} (quoted or spaced paths)")
@@ -344,9 +381,9 @@ def patch_paths(patch):
                 paths.add(name[2:])
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             paths.add(line.split(" ", 2)[2])
-        elif line.startswith(("new file mode ", "deleted file mode ", "old mode ", "new mode ", "index ")):
-            if any(m in line.split() for m in _FORBIDDEN_MODES):
-                raise PatchError("symlink or submodule entries are not allowed")
+        elif in_header and line.startswith(("new file mode ", "deleted file mode ", "old mode ", "new mode ",
+                                            "index ")):
+            _check_mode(line)
     if headers == 0:
         raise PatchError("not a git diff (no 'diff --git' header)")
     return paths
@@ -409,7 +446,7 @@ def patched_exec_paths(exec_paths, patch):
     """Executable paths after `patch`, from the base list and the patch headers alone. As in git, a rename or copy
     takes the base mode of its source unless it states a new one, and the mode on an `index` line changes nothing."""
     base, sections, cur = set(exec_paths), [], None
-    for line in patch.splitlines():
+    for line in _patch_lines(patch):
         m = _DIFF_HDR.match(line)
         if m:
             cur = {"old": m.group(1), "new": m.group(2)}
@@ -499,3 +536,135 @@ def fixture_workflow(name):
     with open(path, encoding="utf-8") as f:
         meta = json.load(f)
     return meta.get("workflow") if isinstance(meta, dict) else None
+
+
+def is_protected_path(path):
+    """PROTECTED_PATHS, any top-level workbench/*.py, any test path, conftest.py and .gitignore."""
+    return any(path == p.rstrip("/") or (p.endswith("/") and path.startswith(p)) for p in PROTECTED_PATHS) \
+        or (path.startswith("workbench/") and path.count("/") == 1 and path.endswith(".py")) \
+        or _is_test_path(path) or path.rsplit("/", 1)[-1] in ("conftest.py", ".gitignore")
+
+
+def path_allowed(path, allow):
+    return any(path == a or (a.endswith("/") and path.startswith(a)) for a in allow)
+
+
+def module_name(path, python_path):
+    """Importable module name of a .py file below one of the python_path directories, else None."""
+    for d in sorted(python_path, key=len, reverse=True):
+        prefix = "" if d == "." else d.rstrip("/") + "/"
+        if path.startswith(prefix) and path.endswith(".py"):
+            parts = path[len(prefix):-3].split("/")
+            if all(p.isidentifier() for p in parts):
+                return ".".join(parts)
+    return None
+
+
+def imported_file(name, files, python_path):
+    """The snapshot file `import name` loads in the runner, else None. `python -m` searches the repo root before
+    python_path; a package or module in an earlier directory wins, directories without __init__.py are merged."""
+    dirs = ["" if d == "." else d.rstrip("/") + "/" for d in (".", *python_path)]
+    parts, found = name.split("."), None
+    for i, part in enumerate(parts):
+        portions = []
+        for d in dirs:
+            base = d + part
+            found = next((f for f in (base + "/__init__.py", base + ".py") if f in files), None)
+            if found:
+                portions = [base + "/"] if found.endswith("/__init__.py") else []
+                break
+            if any(f.startswith(base + "/") for f in files):
+                portions.append(base + "/")
+        if not portions and i < len(parts) - 1:
+            return None
+        dirs = portions
+    return found
+
+
+def check_manual_checks(value):
+    try:
+        if isinstance(value, list) and len(value) <= 20 and all(
+                isinstance(v, str) and len(v.encode()) <= 200 for v in value):
+            return value
+    except UnicodeEncodeError:
+        pass
+    raise PolicyError("manual_checks must be at most 20 strings of at most 200 bytes each")
+
+
+def policy_sha256(policy):
+    return sha256_text(json.dumps({k: policy[k] for k in POLICY_KEYS}, sort_keys=True, ensure_ascii=False))
+
+
+def normalize_policy(value, files, python_path):
+    """Validate an adoption policy against the base snapshot; returns it normalised, with its sha256."""
+    if not isinstance(value, dict) or set(value) - set(POLICY_KEYS) or set(POLICY_KEYS[:3]) - set(value):
+        raise PolicyError("adopt_policy takes mode, allow, regression and optionally manual_checks")
+    if value["mode"] != "conditional":
+        raise PolicyError('mode must be "conditional"')
+    for key in ("allow", "regression"):
+        if not isinstance(value[key], list) or not value[key]:
+            raise PolicyError(f"{key} must be a non-empty list")
+        for entry in value[key]:
+            try:
+                check_rel_path(entry[:-1] if key == "allow" and isinstance(entry, str) and entry.endswith("/")
+                               else entry)
+                entry.encode()
+            except (PatchError, UnicodeEncodeError) as e:
+                raise PolicyError(f"{key}: {e}")
+            if any(c in entry for c in "*?["):
+                raise PolicyError(f"{key}: wildcards are not supported: {entry!r}")
+    for entry in value["allow"]:
+        inside = entry.endswith("/") and (
+            is_protected_path(entry[:-1]) or is_protected_path(entry + "_")
+            or any(p.startswith(entry) for p in PROTECTED_PATHS)
+            or any(f.startswith(entry) and is_protected_path(f) for f in files))
+        if inside or (not entry.endswith("/") and (
+                is_protected_path(entry) or any(p.startswith(entry + "/") for p in PROTECTED_PATHS))):
+            raise PolicyError(f"allow entry {entry!r} covers a protected path", "policy_allows_protected")
+    for path in value["regression"]:
+        base = path.rsplit("/", 1)[-1]
+        if path not in files or not base.startswith("test_") or module_name(path, python_path) is None:
+            raise PolicyError(f"regression: {path!r} is not a test_*.py of the base snapshot under python_path")
+        other = imported_file(module_name(path, python_path), files, python_path)
+        if other != path:
+            raise PolicyError(f"regression: {path!r} would not run: its module name loads {other!r} instead")
+    out = {"mode": "conditional", "allow": sorted(set(value["allow"])),
+           "regression": sorted(set(value["regression"])),
+           "manual_checks": sorted(set(check_manual_checks(value.get("manual_checks", []))))}
+    return {**out, "sha256": policy_sha256(out)}
+
+
+_UNSAFE_HDR = ("deleted file mode ", "old mode ", "new mode ", "rename from ", "rename to ", "copy from ",
+               "copy to ", "rename old ", "rename new ", "+++ /dev/null")
+
+
+def inspect_change(files, exec_paths, patch):
+    """(touched paths, unsafe) of a patch, from its headers and from applying it to a temp copy of the base:
+    deletions, renames, copies, mode changes, new executables and anything but regular files are unsafe."""
+    paths = patch_paths(patch)
+    unsafe = any(line.startswith(_UNSAFE_HDR) or (line.startswith("new file mode ") and _check_mode(line) & 0o111)
+                 for line in _patch_lines(patch)) \
+        or set(patched_exec_paths(exec_paths, patch)) != set(exec_paths)
+    with tempfile.TemporaryDirectory(prefix="wb-policy-") as d:
+        materialize(files, d, exec_paths=exec_paths)
+        git(d, "init", "-q")
+        # plain git apply, so the modes checked below are git's own and not the ones apply_patch would set
+        git(d, "apply", "--whitespace=nowarn", "-", stdin=patch)
+        after = {}
+        for dirpath, dirnames, names in os.walk(d):  # does not follow symlinks
+            if dirpath == d:
+                dirnames.remove(".git")
+            elif not dirnames and not names:  # an empty directory: what git leaves for a submodule
+                unsafe = True
+            for name in dirnames + names:
+                full = os.path.join(dirpath, name)
+                rel, mode = os.path.relpath(full, d).replace(os.sep, "/"), os.lstat(full).st_mode
+                if stat.S_ISREG(mode):
+                    with open(full, "rb") as f:
+                        after[rel] = f.read()
+                    unsafe = unsafe or bool(mode & 0o111 and rel not in exec_paths)
+                elif not stat.S_ISDIR(mode):
+                    after[rel], unsafe = None, True
+    removed = set(files) - set(after)
+    changed = {p for p, data in after.items() if data is None or p not in files or files[p].encode() != data}
+    return paths | removed | changed, unsafe or bool(removed)

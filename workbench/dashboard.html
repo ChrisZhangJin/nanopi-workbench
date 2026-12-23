@@ -36,6 +36,7 @@ header .l { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
 .state.adopted { color:#08101f; background:var(--ok); border-color:var(--ok); }
 .state.rejected { color:#fff; background:#a82d32; border-color:var(--bad); }
 .state.decision_rejected { color:#e99049; border-color:#e99049; }
+.state.decision_deferred, .state.supplement_running { color:var(--warn); border-color:var(--warn); }
 .decision { border-left:3px solid var(--warn); background:var(--card2); padding:6px 10px; margin:6px 0;
             white-space:pre-wrap; overflow-wrap:anywhere; }
 .stalled { color:var(--bad); font-weight:700; }
@@ -194,8 +195,8 @@ pre.code { counter-reset:ln; margin:0; padding:6px 0; white-space:pre; overflow:
 .hl-add { color:#7ee2a0; }
 .hl-del { color:#ff9da0; }
 .copybuf { position:fixed; top:0; left:0; width:1px; height:1px; opacity:0; }
-#app, #detail, [role=tabpanel], #attempts section, #board-shared > div { min-width:0; max-width:100%; }
-header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #board-shared { overflow-wrap:anywhere; }
+#app, #detail, [role=tabpanel], #attempts section, #board-shared > div, #board-audit { min-width:0; max-width:100%; }
+header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #board-shared, #board-audit { overflow-wrap:anywhere; }
 #board-states td, #board-states th, #board-shared td, #board-shared th { overflow-wrap:normal; }
 #board-states table, #board-shared table { min-width:560px; }
 #runsel { max-width:100%; min-width:0; }
@@ -257,6 +258,7 @@ header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #bo
         <h2>每轮泳道</h2>
         <div id="lanes"></div>
         <h2>每轮记录</h2><div id="attempts"></div>
+        <h2>采纳审计</h2><div id="board-audit"></div>
         <h2>共享区</h2><div id="board-shared"></div>
       </div>
       <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" tabindex="0" class="hidden">
@@ -393,13 +395,20 @@ function renderLark(o) {
 
 const EVENT_ZH = { task_submitted: '任务提交', acceptance_frozen: '验收冻结', candidate_ready: '候选提交',
   evidence_ready: '测试证据', verdict_fail: '判定未通过', awaiting_decision: '待人工决策', chat: '消息',
-  plan_ready: '方案提交', adopted: '已采纳', rejected: '已驳回', decision_rejected: '人工驳回，E 重试' };
+  plan_ready: '方案提交', adopted: '已采纳', rejected: '已驳回', decision_rejected: '人工驳回，E 重试',
+  decision_deferred: '人工暂缓', decision_resumed: '人工恢复', supplement_requested: '要求补充验证', supplement_ready: '补充验证返回' };
+// a policy adoption is nobody's decision: the page must never word it as a human's or V's
+const POLICY_LABEL = '策略采纳（无人审核）';
+function policyAdopted(d) { return (d.timeline || []).some(e => e.kind === 'adopted' && e.actor === 'policy'); }
 function renderTimeline(d) {
   const tl = $('timeline'); tl.textContent = '';
+  const byPolicy = policyAdopted(d);
   for (const e of d.timeline || []) {
+    const checked = byPolicy && e.kind === 'awaiting_decision';
     const tr = document.createElement('tr');
-    const cells = [e.seq, fmt(e.at), EVENT_ZH[e.kind] || e.kind, ownerZh(e.actor), e.attempt != null ? '第 ' + e.attempt + ' 轮' : '–',
-      e.next_owner ? ownerZh(e.next_owner) : (e.kind === 'awaiting_decision' ? '人工' : '–')];
+    const kind = checked ? '判定后策略检查' : e.kind === 'adopted' && e.actor === 'policy' ? POLICY_LABEL : EVENT_ZH[e.kind] || e.kind;
+    const cells = [e.seq, fmt(e.at), kind, ownerZh(e.actor), e.attempt != null ? '第 ' + e.attempt + ' 轮' : '–',
+      checked ? ownerZh('policy') : e.next_owner ? ownerZh(e.next_owner) : (e.kind === 'awaiting_decision' ? '人工' : '–')];
     cells.forEach((c, i) => {
       const td = document.createElement('td');
       td.textContent = String(c);
@@ -805,15 +814,27 @@ function flowBody(id, det, x) {
     return;
   }
   if (id === 'human') {
+    if (x.byPolicy) {
+      dHead(det, POLICY_LABEL, null);
+      dText(det, '本轮没有经过人工审核：由建运行时冻结的策略自动记录采纳，未应用、未合并、未推送。详见「轮次记录」标签页的采纳审计。');
+      return;
+    }
     dHead(det, '人工审核', x.awaitEv ? dProv(A, x.awaitEv.seq, x.awaitEv.at, x.awaitEv.actor || 'V') : null);
     if (!x.awaitEv) dText(det, '本运行尚未到达人工审核');
     dText(det, '需要审查：候选补丁（E3）、公开与隐藏测试结果（V3），以及 V 的判定（V4）。');
-    const p = dEl('p');
-    p.appendChild(dGloss('待人工决策', decisionTip(flowData && flowData.run)));
-    p.appendChild(document.createTextNode(x.gated
-      ? '：人在 V 的 TUI 中回答，由 V 转述记录，本页面没有审批操作。'
-      : '：批准与采纳在 Workbench 之外完成，本页面没有审批操作。'));
-    det.appendChild(p);
+    const st = flowData && flowData.run && x.A === flowLatest ? flowData.run.state : '';
+    if (st === 'decision_deferred' || st === 'supplement_running') {
+      dText(det, st === 'decision_deferred'
+        ? '已暂缓：当前不在等待决定。想继续时请在 V 的 TUI 中说明恢复或驳回；本页面只读。'
+        : '补充验证中：Runner 返回结果前不能采纳；如要驳回请告诉 V；本页面只读。');
+    } else {
+      const p = dEl('p');
+      p.appendChild(dGloss('待人工决策', decisionTip(flowData && flowData.run)));
+      p.appendChild(document.createTextNode(x.gated
+        ? '：人在 V 的 TUI 中回答，由 V 转述记录，本页面没有审批操作。'
+        : '：批准与采纳在 Workbench 之外完成，本页面没有审批操作。'));
+      det.appendChild(p);
+    }
     if (x.dec) det.appendChild(decisionBox(x.dec));
     return;
   }
@@ -824,7 +845,7 @@ function flowBody(id, det, x) {
     if (x.c) items.push('候选补丁 · 第 ' + A + ' 轮 · 事件 #' + x.c.seq);
     if (x.evSeq != null) items.push('测试证据 · 第 ' + A + ' 轮 · 事件 #' + x.evSeq);
     if (x.endEv) items.push('判定 · 第 ' + A + ' 轮 · 事件 #' + x.endEv.seq);
-    if (x.awaitEv) items.push('待人工决策 · 事件 #' + x.awaitEv.seq);
+    if (x.awaitEv) items.push((x.byPolicy ? '判定后策略检查' : '待人工决策') + ' · 事件 #' + x.awaitEv.seq);
     if (x.dec) items.push('人工决定（由 V 转述） · 事件 #' + x.dec.seq);
     if (items.length) det.appendChild(dList(items)); else dText(det, '尚无交换的产物');
     return;
@@ -841,7 +862,7 @@ function renderFlowDetail() {
   det.appendChild(dEl('strong', n.label + ' · ' + n.state + (n.isNext ? '（当前）' : ''), 'flow-head'));
   const regId = n.id === 'human' ? 'H' : n.id === 'exchange' ? 'X' : n.id;
   const wn = flowCtx.wf ? (flowCtx.wf.nodes || []).find(x => x.id === regId) : null;
-  if (wn && wn.contract) dContract(det, wn.contract, regId);
+  if (wn && wn.contract && !(regId === 'H' && flowCtx.byPolicy)) dContract(det, wn.contract, regId);  // H never ran
   flowBody(n.id, det, flowCtx);
   const key = n.id + '|' + [...det.querySelectorAll('[data-item]')].map(x => x.getAttribute('data-item') + (contentById.get(x.getAttribute('data-item')) || {}).sha256).join() + det.textContent;
   if (host.dataset.sig === key) return;
@@ -899,7 +920,11 @@ function renderFlow(d) {
   const gated = run.human_gate === 'v_relay';
   const dec = (d.decisions || []).find(x => x.attempt === A) || null;
   const humanNo = dec && dec.outcome === 'decision_rejected' ? dec : null;
-  const humanState = dec ? decisionWord(dec) + '（由 V 转述）'
+  // the attempt the policy adopted: it never reached a human
+  const byPolicy = !!awaitEv && policyAdopted(d);
+  const humanState = byPolicy ? POLICY_LABEL : dec ? decisionWord(dec) + '（由 V 转述）'
+    : run.state === 'decision_deferred' && A === flowLatest ? '已暂缓'
+    : run.state === 'supplement_running' && A === flowLatest ? '补充验证中'
     : (gated ? !!awaitEv : runAwait) ? '待人工决策' : '未到达';
   const pubN = acc ? ((acc.public_tests || []).reduce((s, f) => s + ((f.tests || []).length), 0) ||
     Object.keys((acc.public && acc.public.files) || {}).length) : null;
@@ -939,7 +964,7 @@ function renderFlow(d) {
     { id: 'V5', label: 'V⑤ 提炼下轮验证改进', cls: 'v', done: false, state: '当前版本未实现', inp: '–', ev: '–' },
     { id: 'exchange', label: '共享交换', cls: 'x', done: true,
       state: exLines.join(' · '), inp: '工作流事件', ev: '事件 ' + events.length + ' 条' },
-    { id: 'human', label: '人工审核', cls: 'h', done: gated ? !!awaitEv : runAwait,
+    { id: 'human', label: byPolicy ? '人工审核（未经过）' : '人工审核', cls: 'h', done: !byPolicy && (gated ? !!awaitEv : runAwait),
       state: humanState, inp: '工作流交接', ev: awaitEv ? '#' + awaitEv.seq : '无' }
   ];
   // workflow runs: node states, current-node highlight and attempt-scoped text come from the workflow projection
@@ -957,6 +982,10 @@ function renderFlow(d) {
         : ({ ready: key === 'H' ? '待人工决策' : '待接手', waiting: '等待前序',
              not_applicable: '本版本不适用', unimplemented: '当前版本未实现' }[s.status] || s.status);
     }
+  }
+  for (const n of nodes) {
+    if (n.id === 'human' && (byPolicy || (A === flowLatest && ['decision_deferred', 'supplement_running'].includes(run.state)))) n.state = humanState;
+    if (n.id === 'V3' && A === flowLatest && run.state === 'supplement_running') n.state = '补充验证中 · Runner 重跑';
   }
   // ring from /board; a past attempt picked in the selector shows no current / next marker and no motion
   const ring = flowRing && flowRing.run === run.id ? flowRing.ring : null;
@@ -981,9 +1010,9 @@ function renderFlow(d) {
       live: !!(c && e), dur: flowDur(c && c.at, e && e.at) },
     { from: 'V4', to: 'E4', ring: 'v', label: '判定与公开反馈', pts: [fp('V4'), [760, 560], fp('E4')],
       live: !!failEv, dur: flowDur(e && e.at, failEv && failEv.at) },
-    { from: 'V4', to: 'human', ring: 'g', label: (endV && endV.verdict === 'fail' ? '次数用完' : '通过') + ' → 人工审核',
+    { from: 'V4', to: 'human', ring: 'g', label: byPolicy ? '策略采纳，不经人工' : (endV && endV.verdict === 'fail' ? '次数用完' : '通过') + ' → 人工审核',
       pts: [fp('V4'), [900, 740], fp('human')],
-      live: !!awaitEv, dur: flowDur(e && e.at, awaitEv && awaitEv.at) },
+      live: !!awaitEv && !byPolicy, dur: flowDur(e && e.at, awaitEv && awaitEv.at) },
     { from: 'V4', to: 'E5', ring: 'r', label: '未通过 → E 重试', retry: true,
       pts: [fp('V4'), [1027, 820], [245, 820], fp('E5')],
       live: !!failEv && (wf ? nextPlanned : true), dur: flowDur(e && e.at, failEv && failEv.at) }
@@ -1024,7 +1053,7 @@ function renderFlow(d) {
   const evSeq = e && e.seq != null ? e.seq : (evEvent ? evEvent.seq : null);
   const evAt = e && e.at != null ? e.at : (evEvent ? evEvent.at : null);
   flowNodes = nodes;
-  flowCtx = { A, c, e, acc, accEv, taskEv, failEv, awaitEv, endEv, endV, vds, evSeq, evAt, hiddenM, wf, wfA, dec, gated };
+  flowCtx = { A, c, e, acc, accEv, taskEv, failEv, awaitEv, endEv, endV, vds, evSeq, evAt, hiddenM, wf, wfA, dec, gated, byPolicy };
   const signature = JSON.stringify([run.id, run.state, A, attempts, live && ring, nodes.map(n => [n.id, n.disp, n.done, n.ringState]),
     drawn.map(x => [x.d, x.live, x.label, x.dur, x.active])]);
   if (signature === flowSignature) { renderFlowDetail(); return; }
@@ -1160,8 +1189,9 @@ function renderFlow(d) {
 
 const STATE_ZH = { new: '新建', acceptance_frozen: '验收已冻结', candidate_ready: '候选已就绪',
   evidence_ready: '证据已就绪', verdict_fail: '裁决未通过', awaiting_decision: '待人工决策',
-  plan_ready: '方案已提交', adopted: '已采纳', rejected: '已驳回', decision_rejected: '人工驳回，E 重试' };
-const OWNER_ZH = { E: 'E（实现方）', V: 'V（验收方）', runner: 'Runner（测试执行）', human: '人工', '人工': '人工' };
+  plan_ready: '方案已提交', adopted: '已采纳', rejected: '已驳回', decision_rejected: '人工驳回，E 重试',
+  decision_deferred: '已暂缓', supplement_running: '补充验证中' };
+const OWNER_ZH = { E: 'E（实现方）', V: 'V（验收方）', runner: 'Runner（测试执行）', human: '人工', '人工': '人工', policy: '策略（服务端）' };
 const DECISION_TIP = '终态：Workbench 不会再自动推进。是否采纳这份补丁，需要你在 Workbench 之外决定。';
 const GATED_TIP = '等待人工决定：请在 V 的 TUI 中回答，V 会转述并记录；本页面只读。';
 function decisionTip(run) { return run && run.human_gate === 'v_relay' ? GATED_TIP : DECISION_TIP; }
@@ -1191,7 +1221,8 @@ function renderStatus(d) {
   const lastV = vs[vs.length - 1] || null, lastC = cands[cands.length - 1] || null;
   const used = run.candidates ?? cands.length;
   const max = run.max_candidates;
-  const owner = st === 'awaiting_decision' ? 'human' : (d.next_owner || null);
+  const owner = st === 'awaiting_decision' || st === 'decision_deferred' ? 'human'
+    : st === 'supplement_running' ? 'runner' : (d.next_owner || null);
   const gated = run.human_gate === 'v_relay';
   const decisions = d.decisions || [], lastD = decisions[decisions.length - 1] || null;
   const decided = lastD ? lastD.attempt : used;
@@ -1204,6 +1235,12 @@ function renderStatus(d) {
     sentence = (lastV && lastV.verdict === 'pass')
       ? '第 ' + round + ' 轮已通过' + counts + '，等待你审查补丁'
       : '已进入待人工决策' + counts;
+  } else if (st === 'decision_deferred') {
+    sentence = '第 ' + used + ' 轮补丁的决定已暂缓（由 V 转述），没有期限';
+  } else if (st === 'supplement_running') {
+    sentence = '第 ' + used + ' 轮补丁正在补充验证：Runner 按冻结验收重跑';
+  } else if (st === 'adopted' && policyAdopted(d)) {
+    sentence = '第 ' + used + ' 轮补丁由策略自动记录采纳（无人审核；未应用、未合并、未推送）';
   } else if (st === 'adopted') {
     sentence = '第 ' + decided + ' 轮补丁已被人工采纳（由 V 转述）；Workbench 不会自动应用或合并';
   } else if (st === 'rejected') {
@@ -1229,6 +1266,8 @@ function renderStatus(d) {
     ? '请到 V 的 TUI 中回答' + (lastV && lastV.verdict === 'fail' ? '（最后判定未通过，只能驳回）' : '采纳或驳回') +
       '；补丁见「轮次记录」标签页，本页面只读'
     : '审查补丁后在 Workbench 之外决定是否采纳（Workbench 内没有决定入口，补丁见「轮次记录」标签页）']);
+  if (st === 'decision_deferred') rows.push(['你需要做什么', '想继续时请到 V 的 TUI 中说明恢复（恢复后才能采纳）或驳回；本页面只读']);
+  if (st === 'supplement_running') rows.push(['你需要做什么', '等待重跑结果；期间不能采纳，如要驳回请告诉 V；本页面只读']);
   rows.push(['轮次', used + ' / ' + (max ?? '–')]);
   rows.push(['总耗时', (run.created != null && run.last_event_at != null) ? fmtDur(run.last_event_at - run.created) : '–']);
   const historyOpen = !!box.querySelector('details[open]');
@@ -1500,7 +1539,10 @@ function renderBoard(d) {
     if (n && n.status === 'active' && n.duration_s != null) li.querySelector('.elapsed').textContent = ' · 已等待 ' + fmtDur(n.duration_s);
   });
   const sb = $('board-states'), states = d.states || [], edges = d.edges || [], trans = d.transitions || [];
-  const name = id => (states.find(s => s.id === id) || {}).label || stateZh(id);
+  // under a policy adoption, awaiting_decision was only the instant of the server's check
+  const byPolicy = edges.some(e => e.actor === 'policy' && e.count);
+  const checked = id => byPolicy && id === 'awaiting_decision';
+  const name = id => checked(id) ? '判定后策略检查' : (states.find(s => s.id === id) || {}).label || stateZh(id);
   redraw(sb, 'states', JSON.stringify([states.map(s => [s.id, s.visits, s.current, s.last_at]), edges, trans]), () => {
     const table = (head, rows, attrs) => {
       const t = dTable(head, rows);
@@ -1509,8 +1551,8 @@ function renderBoard(d) {
     };
     sb.append(dEl('h2', '状态记录'),
       table(['状态', '责任方', '进入次数', '首次进入', '最近进入', '累计停留'],
-        states.map(s => [(s.current ? '▶ 当前 · ' : s.visits ? '✓ ' : '') + s.label + (s.terminal ? '（终态）' : ''),
-          ownerZh(s.owner), s.visits, fmt(s.first_at), fmt(s.last_at), s.terminal ? '–' : fmtDur(s.total_s)]),
+        states.map(s => [(s.current ? '▶ 当前 · ' : s.visits ? '✓ ' : '') + name(s.id) + (s.terminal ? '（终态）' : ''),
+          ownerZh(checked(s.id) ? 'policy' : s.owner), s.visits, fmt(s.first_at), fmt(s.last_at), s.terminal ? '–' : fmtDur(s.total_s)]),
         i => [['data-state', states[i].id]]));
     sb.appendChild(dEl('h4', '实际切换'));
     sb.appendChild(dTable(['序号', '切换', '操作方', '轮次', '时间', '在前一状态耗时'],
@@ -1552,16 +1594,52 @@ function renderShared(d) {
   redraw(rest, 'shared', JSON.stringify([d.experiments, d.task]), () => {
     rest.appendChild(dEl('h4', '实验记录'));
     const ex = d.experiments || [];
-    rest.appendChild(ex.length ? dTable(['轮次', '假设 / 实现', '改动', '证据', '判定', '人工决定'], ex.map(x => [x.attempt,
+    rest.appendChild(ex.length ? dTable(['轮次', '假设 / 实现', '改动', '证据', '判定', '决定'], ex.map(x => [x.attempt,
       x.plan ? [x.plan.hypothesis, x.plan.approach].filter(Boolean).join(' / ') : '–',
       x.change ? (x.change.paths || []).join('、') + ' · ' + flowKb(x.change.bytes) : '–',
       x.evidence ? x.evidence.status : '–', x.verdict ? x.verdict.verdict : '–',
-      x.decision ? (EVENT_ZH[x.decision.outcome] || x.decision.outcome) : '–'])) : dEl('p', '暂无实验记录', 'dim'));
+      x.decision ? (x.decision.decided_by === 'policy' ? POLICY_LABEL : EVENT_ZH[x.decision.outcome] || x.decision.outcome) : '–'])) : dEl('p', '暂无实验记录', 'dim'));
     rest.appendChild(dEl('h4', '任务记录历史'));
     rest.appendChild(dTable(['序号', '事件', '操作方', '时间'],
-      ((d.task || {}).history || []).map(h => [h.seq, EVENT_ZH[h.kind] || h.kind, ownerZh(h.actor), fmt(h.at)])));
+      ((d.task || {}).history || []).map((h, i, all) => [h.seq,
+        h.actor === 'policy' ? POLICY_LABEL : h.kind === 'awaiting_decision' && all.some(x => x.actor === 'policy') ? '判定后策略检查'
+          : EVENT_ZH[h.kind] || h.kind, ownerZh(h.actor), fmt(h.at)])));
   });
   renderContent();
+}
+
+// ---- adoption audit (/audit): the frozen policy, the server's check and the decision history; read-only
+const CHECK_ZH = { verdict_not_pass: 'V 判定未通过', evidence_mismatch: '证据与当前候选或验收不一致',
+  evidence_not_ok: '证据无效或非 docker 环境', public_failed: '公开测试未通过', holdout_failed: '隐藏测试未通过',
+  regression_missing: '缺少回归套件', regression_failed: '回归测试未通过', skipped_tests: '有跳过的测试', timed_out: '测试超时',
+  open_severe_issue: '有未关闭的严重问题单', protected_path: '改动了受保护路径', path_not_allowed: '改动超出允许路径',
+  unsafe_change: '删除、改名、复制或权限变化', manual_check_required: '需要人工核对',
+  prior_human_action: '此前已有人工动作', policy_error: '策略检查出错' };
+const DECIDED_ZH = { policy: '策略自动记录（无人审核）', human_relayed: '人工（由 V 转述）', runner: 'Runner 重跑' };
+function renderAudit(d) {
+  const root = $('board-audit'), p = d.policy, ev = d.evaluation, actions = d.actions || [];
+  root.setAttribute('data-outcome', ev ? ev.outcome : 'none');
+  redraw(root, 'audit', JSON.stringify(d), () => {
+    if (!p) root.appendChild(dEl('p', '人工模式：本运行没有采纳策略，一切决定由人作出', 'dim'));
+    else {
+      root.appendChild(dEl('p', '条件采纳策略（建运行时冻结）· sha256 ' + p.sha256, 'mono'));
+      root.appendChild(dList(['允许路径：' + p.allow.join('、'), '回归测试：' + p.regression.join('、'),
+        '策略要求的人工核对项：' + p.manual_checks_count]));
+      root.appendChild(dEl('p', !ev ? '尚未进行策略检查' : ev.outcome === 'adopted'
+        ? '检查结果：全部通过，策略自动记录采纳（无人审核；未应用、未合并、未推送）' : '检查结果：未自动采纳，交给人决定'));
+      if (ev && ev.outcome !== 'adopted') {
+        if (!d.reveal) root.appendChild(dEl('p', '失败码需勾选「显示私有内容」', 'dim'));
+        else root.appendChild(dEl('ul')).append(...ev.checks.map(code => {
+          const li = dEl('li', code + ' · ' + (CHECK_ZH[code] || '')); li.setAttribute('data-check', code); return li;
+        }));
+      }
+    }
+    if (!actions.length) { root.appendChild(dEl('p', '暂无决定记录', 'dim')); return; }
+    root.appendChild(dTable(['序号', '动作', '决定方', '时间', '说明'], actions.map(a => [a.seq,
+      a.decided_by === 'policy' ? POLICY_LABEL : EVENT_ZH[a.kind] || a.kind, DECIDED_ZH[a.decided_by] || a.decided_by, fmt(a.at),
+      [a.mode ? '方式：' + a.mode : null, a.reason ? '原因：' + a.reason : null, a.human_reply ? '人的原话：' + a.human_reply : null]
+        .filter(Boolean).join('；') || (d.reveal ? '–' : '未显示私有内容')])));
+  });
 }
 
 function renderDetail(d) {
@@ -1585,11 +1663,13 @@ function clearPrivate() {
   flowRing = null; detailKey = ''; boardData = null; sharedData = null; contentItems = null; contentById.clear(); drawnSig.clear();
   // Leaf render targets only. Never list a wrapper (#detail, #app): clearing it deletes the static render targets for good.
   for (const id of ['status', 'task', 'flow', 'acceptance', 'attempts', 'lanes', 'timeline', 'chat',
-    'board-tasks', 'board-nodes', 'board-states', 'board-shared']) {
+    'board-tasks', 'board-nodes', 'board-states', 'board-shared', 'board-audit']) {
     const el = $(id);
     if (!el) { console.error('clearPrivate: render target #' + id + ' is missing from the markup'); continue; }
     el.textContent = '';
   }
+  const audit = $('board-audit');
+  if (audit) { audit.textContent = ''; audit.removeAttribute('data-outcome'); }
 }
 
 // one guarded request: renders only if the view (run, reveal, login) is still the one that asked
@@ -1616,6 +1696,7 @@ function pollOnce() {
   load('/ui/tasks', renderTasks);
   load(base + '/board', renderBoard);
   load(base + '/shared' + q, renderShared);
+  load(base + '/audit' + q, renderAudit);
   load(base + '/content' + q, d => {
     contentItems = d.items || [];
     contentById.clear();

@@ -10,7 +10,14 @@ Commands (all print JSON on stdout; errors go to stderr with exit 1):
   works with a role token or a watch token (WB_TOKEN=$WB_WATCH_TOKEN). Read-only; on error: stderr, exit 1.
   `wb show ID` returns your inbox item ID with its event; `wb show` alone returns the run (--timeline: + events).
   wb submit TARGET --json PAYLOAD --key K     (TARGET: acceptance_frozen, candidate_ready, evidence_ready, verdict,
-      human_decision: V only, runs with human_gate; only after the human answered in V's TUI)
+      supplement_evidence, human_decision)
+      human_decision: V only, runs with human_gate; only after the human answered in V's TUI. Values of "decision":
+        adopt
+        reject       also works while deferred or supplement_running
+        defer        needs a reason
+        resume       from decision_deferred
+        supplement   with "mode" rerun (at most 3 per candidate) or note (reason = what was checked by hand)
+      supplement_evidence: runner only; same payload as evidence_ready.
   wb contract                                  current step contract (markdown + sha256) from `wb next`; {"contract": null} if none
 Shared area (docs/guides/shared-area.md):
   wb record task                               the run's task, state and event history (no payloads, no chat)
@@ -168,7 +175,8 @@ def ticket(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="wb", description=__doc__.split("\n")[0])
+    ap = argparse.ArgumentParser(prog="wb", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("whoami")
     sub.add_parser("next")
