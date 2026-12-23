@@ -175,6 +175,7 @@
 - `<n>` 和项的 `attempt` 按第 3 节的轮次定义计算；toy 和无工作流运行的事件可能没有 `attempt` 字段，不能依赖它。阶段模板的项 `view` 固定为 `overview`，`attempt` 为 `null`。
 - 扩展名：`.py` 为 `python`，`.json` 为 `json`，`.diff`、`.patch` 为 `diff`，`.md` 为 `markdown`，其他为 `text`。
 - 值为 `null`、空字符串或不存在时不产生该项。同一轮同一字段只出现一次。`items` 的 `id` 不重复。
+- `items` 的顺序：按上表的行序；同一行内依次按轮次升序、节点 id 升序、文件名或字段名升序、问题单新建先后、历史序号或 `seq` 升序。同一节点 `produce` 在 `done` 之前，方案字段按上表列出的顺序。`attempt:<n>:…` 各行按行序排列（即先列完所有轮次的方案，再列补丁）。
 - **先过滤后渲染**：除阶段模板外，内容只能取自同一调用者、同一 `reveal` 下的 `dashboard_detail` 和 `dashboard_shared` 结果。不带 `reveal=1` 时任何键（含 `doc`、`lines`）中都不得出现这两个来源没有的内容。
 - 每项的键：`id`、`view`、`attempt`（与轮次无关时为 `null`）、`format`、`text`、`sha256`、`truncated`；`markdown` 项另有 `doc`（`render_markdown(text)` 的结果），其他项另有 `lines`（`highlight(text, format)` 的结果）。
 - `text` 是供复制的原文。来自字符串的字段原样保留（文件不重新排版）；来自对象或数组的字段为 `json.dumps(值, ensure_ascii=False, indent=2, sort_keys=True)`。
@@ -448,8 +449,6 @@ python3 -B workbench/preview_dashboard.py [--port N]
 
 沙箱没有浏览器和 node，测试通过不代表页面能正常运行（脚本语法错误也测不出来）。采纳前由人运行第 16 节的预览命令，打开 `url`，逐项确认：
 
-- [ ] 页面能登录，浏览器控制台没有报错。
-
 最重要的三项：
 
 - [ ] Markdown：任务正文、阶段模板、方案、问题单中的表格、嵌套列表、代码块、链接显示正确；写入的 HTML 只显示为文字。
@@ -458,6 +457,7 @@ python3 -B workbench/preview_dashboard.py [--port N]
 
 其他：
 
+- [ ] 页面能登录，浏览器控制台没有报错。
 - [ ] 停留超过两个轮询周期，滚动位置、展开区、标签页不变，动画不重启。
 - [ ] 任务列表一眼能看出每个任务的状态、责任方和已等待时间；点击可切换。
 - [ ] 关键节点和切换记录按顺序排列，带时间和耗时，重试回路看得懂。
