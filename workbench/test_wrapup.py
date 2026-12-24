@@ -144,6 +144,17 @@ class WorkflowTests(unittest.TestCase):
                 with self.subTest(file=parts[-1], word=word):
                     self.assertIn(word, text)
 
+    def test_skill_waits_for_the_human_on_an_approval_item(self):
+        with open(os.path.join(WB_DIR, "skill", "workbench", "SKILL.md"), encoding="utf-8") as f:
+            text = f.read()
+        loop = next(line for line in text.splitlines() if line.startswith("4. `wb next` again"))
+        exception = loop.partition("**Exception:**")[2]
+        for word in ("`awaiting_decision`", "`wrapup_approval`", "`show_command`", "restart", "end the turn",
+                     "do not call `wb next` again until the human has answered"):
+            with self.subTest(word=word):
+                self.assertIn(word, exception)
+        self.assertIn("Never give `wb say` a key of the form `item-<id>`", text)
+
 
 class OpeningTests(Base, unittest.TestCase):
     def assert_none(self):
