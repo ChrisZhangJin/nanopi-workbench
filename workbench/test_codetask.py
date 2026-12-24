@@ -86,6 +86,100 @@ class PatchValidationTests(unittest.TestCase):
                 codetask.load_fixture(bad)
 
 
+def header_diff(*lines, eol="\n"):
+    """A 100% similarity patch of workbench/a -> workbench/b with the given extended header lines."""
+    return ("diff --git a/workbench/a b/workbench/b\nsimilarity index 100%\n"
+            + "".join(line + eol for line in lines))
+
+
+class RenameHeaderTests(unittest.TestCase):
+    """`rename old/new` headers are refused; git's usual headers behave as before (cases A1-A11)."""
+
+    ALLOWED = ["workbench/"]
+    OLD_NEW = header_diff("rename old tests/x", "rename new tests/y")
+
+    def assert_rejected(self, patch, message="unsupported rename header"):
+        with self.assertRaisesRegex(PatchError, message):
+            codetask.validate_patch(patch, self.ALLOWED)
+
+    def test_a1_old_new_rename_of_test_file(self):
+        self.assert_rejected(self.OLD_NEW)
+
+    def test_a2_old_new_rename_outside_allowed(self):
+        self.assert_rejected(header_diff("rename old docs/x", "rename new docs/y"))
+
+    def test_a3_mixed_with_from_to(self):
+        for lines in (("rename old tests/x", "rename to workbench/b"),
+                      ("rename from workbench/a", "rename new tests/y")):
+            with self.subTest(lines):
+                self.assert_rejected(header_diff(*lines))
+
+    def test_a4_crlf_and_later_file(self):
+        first = ("diff --git a/workbench/a b/workbench/a\n--- a/workbench/a\n+++ b/workbench/a\n"
+                 "@@ -1 +1 @@\n-a\n+b\n")
+        for name, patch in (("crlf", header_diff("rename old tests/x", "rename new tests/y", eol="\r\n")),
+                            ("later file", first + self.OLD_NEW)):
+            with self.subTest(name):
+                self.assert_rejected(patch)
+
+    def test_a5_old_new_inside_allowed(self):
+        self.assert_rejected(header_diff("rename old workbench/a", "rename new workbench/b"))
+
+    def test_a6_submission_is_400_and_takes_no_attempt(self):
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Ledger(os.path.join(d, "c.sqlite"))
+            try:
+                tok = ledger.create(None, 2, "code", "textstats")["tokens"]
+                ledger.transition(tok["V"], "acceptance_frozen", codetask.fixture_acceptance("textstats"), "f")
+                patch = ("diff --git a/textstats/a b/textstats/b\nsimilarity index 100%\n"
+                         "rename old README.md\nrename new textstats/r.md\n")
+                payload = candidate(patch, 1, ledger.repo(tok["E"])["sha256"])
+                with self.assertRaisesRegex(WBError, "unsupported rename header") as cm:
+                    ledger.transition(tok["E"], "candidate_ready", payload, "c1")
+                self.assertEqual(cm.exception.code, 400)
+                self.assertEqual(ledger.task(tok["E"])["run"]["candidates"], 0)
+                self.assertNotIn("candidate_ready", [e["kind"] for e in ledger.timeline(tok["E"])["events"]])
+            finally:
+                ledger.close()
+
+    def test_a7_runner_rejects_before_sandbox(self):
+        files = {"tests/x": "a\n", "workbench/a": "a\n"}
+        repo = {"files": files, "allowed_paths": self.ALLOWED, "sha256": codetask.files_sha256(files)}
+        run = {"acceptance": {"public": {}, "private": {}}}
+        ev = runner_code.evaluate(run, repo, candidate(self.OLD_NEW, 1, repo["sha256"]), available=False)
+        self.assertEqual(ev["status"], "patch_rejected")
+        self.assertIn("unsupported rename header", ev["reason"])
+
+    def test_a8_from_to_rename_is_accepted_and_applies(self):
+        patch = header_diff("rename from workbench/a", "rename to workbench/b")
+        self.assertEqual(codetask.validate_patch(patch, self.ALLOWED), ["workbench/a", "workbench/b"])
+        with tempfile.TemporaryDirectory() as d:
+            codetask.materialize({"workbench/a": "a\n"}, d)
+            codetask.git(d, "init", "-q")
+            codetask.apply_patch(d, patch)
+            self.assertFalse(os.path.exists(os.path.join(d, "workbench", "a")))
+            with open(os.path.join(d, "workbench", "b")) as f:
+                self.assertEqual(f.read(), "a\n")
+
+    def test_a9_from_to_and_copy_of_test_file_stay_rejected(self):
+        for lines in (("rename from tests/x", "rename to tests/y"), ("copy from tests/x", "copy to workbench/b")):
+            with self.subTest(lines):
+                self.assert_rejected(header_diff(*lines), "patch touches test path")
+
+    def test_a10_hunk_text_and_new_file_are_accepted(self):
+        hunk = ("diff --git a/workbench/a b/workbench/a\n--- a/workbench/a\n+++ b/workbench/a\n"
+                "@@ -1 +1,2 @@\n a\n+rename old tests/x\n")
+        for path, patch in (("workbench/a", hunk), ("workbench/new.py", new_file_diff("workbench/new.py"))):
+            with self.subTest(path):
+                self.assertEqual(codetask.validate_patch(patch, self.ALLOWED), [path])
+                codetask.check_patch_applies({"workbench/a": "a\n"}, patch)
+
+    def test_a11_inspect_change_still_marks_old_new_unsafe(self):
+        paths, unsafe = codetask.inspect_change({"tests/x": "a\n", "workbench/a": "a\n"}, [], self.OLD_NEW)
+        self.assertLessEqual({"tests/x", "tests/y"}, set(paths))
+        self.assertIs(unsafe, True)
+
+
 class CodeLedgerTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
