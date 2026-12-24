@@ -3,7 +3,7 @@
 
 Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $WB_HOST] [--fixture textstats]
                                      [--max-candidates 3] [--workflow flywheel-v1] [--model-e NAME] [--model-v NAME] [--nanopi-bin nanopi]
-                                     [--adopt-policy FILE]
+                                     [--adopt-policy FILE] [--import-experience FILE --import-sha256 H]
   - starts workbench.py (or reuses --url with WB_ADMIN_TOKEN set) and creates one `code` run
     with human_gate=v_relay: the human answers adopt/reject in V's TUI and V records it (relayed, unverified)
   - --workflow flywheel-v1: the run follows the flywheel workflow (E plan_ready before each candidate, V strategy/
@@ -11,6 +11,9 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
   - --workflow auto: $WB_WORKFLOW, else "workflow" in the fixture's fixture.json, else flywheel-v1 (what wb-start.sh uses)
   - --adopt-policy FILE: JSON conditional adoption policy, frozen into the run at creation (needs
     --workflow flywheel-v2; see README). Without it every decision is the human's
+  - --import-experience FILE --import-sha256 H: carry a `handoff.py export` bundle into the new run. Giving the
+    SHA-256 of the file you have read is the confirmation; both are needed, --workflow flywheel-v2 too, and every
+    check happens before any file is written or process started. Default: nothing is imported
   - --host HOST: bind address of the started server AND the host used in WB_URL, the runner and the dashboard URL
     (default $WB_HOST, else 127.0.0.1). For LAN access pass the machine's concrete LAN IPv4 or hostname (plain, no scheme/port).
     0.0.0.0 is refused (clients cannot connect to it). A non-loopback host prints a warning: tokens travel in
@@ -31,10 +34,10 @@ Watch contract (nanopi 0.19.3): name [a-z0-9_-]{1,32} not "all"; interval 5s..1h
 notify is required and may only use {count}, {new}, {name}; the command runs with `sh -c` in the session cwd.
 Watches in a project's .nanopi/config.toml run only when the project is trusted (`-a` per run, or a saved decision).
 """
-import argparse, ipaddress, json, os, re, secrets, shlex, signal, socket, subprocess, sys, time
+import argparse, hashlib, ipaddress, json, os, re, secrets, shlex, signal, socket, subprocess, sys, time
 import urllib.parse
 import codetask
-from workbench import WORKFLOWS, call
+from workbench import WORKFLOWS, call, experience_problem
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WB = os.path.join(HERE, "wb")
@@ -181,6 +184,27 @@ def pick_workflow(fixture):
     return name
 
 
+def load_experience(path, sha256):
+    """The bundle of a confirmed import. Raises ValueError: unreadable, another hash than confirmed, or invalid."""
+    def unique(pairs):
+        out = dict(pairs)
+        if len(out) != len(pairs):  # what the reviewer read must be what is imported
+            raise ValueError("duplicate JSON key")
+        return out
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise ValueError(f"cannot read {path}: {e.strerror}")
+    if hashlib.sha256(raw).hexdigest() != sha256.lower():  # the hash of the file is not offered for copying
+        raise ValueError("--import-sha256 does not match the file; review it, then take its sha256")
+    bundle = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    problem = experience_problem(bundle)
+    if problem:
+        raise ValueError(problem)
+    return bundle
+
+
 def setup(args):
     root = os.path.abspath(args.root)
     if os.path.exists(os.path.join(root, "pids")):
@@ -209,6 +233,16 @@ def setup(args):
             sys.exit(f"--adopt-policy: {e}")
         if policy is None or args.workflow != "flywheel-v2":
             sys.exit("--adopt-policy needs a policy object and --workflow flywheel-v2")
+    experience = None
+    if args.import_experience is not None or args.import_sha256 is not None:  # checked before anything starts
+        if args.import_experience is None or args.import_sha256 is None:
+            sys.exit("--import-experience and --import-sha256 must be given together")
+        if args.workflow != "flywheel-v2":
+            sys.exit("experience_unsupported_run: --import-experience needs --workflow flywheel-v2")
+        try:
+            experience = load_experience(args.import_experience, args.import_sha256)
+        except (ValueError, RecursionError) as e:
+            sys.exit(f"experience_invalid: {e}")
     for d in ("env", "E", "V"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     os.chmod(os.path.join(root, "env"), 0o700)
@@ -236,6 +270,7 @@ def setup(args):
                        {"kind": "code", "fixture": args.fixture, "max_candidates": args.max_candidates,
                         "human_gate": "v_relay",
                         **({} if policy is None else {"adopt_policy": policy}),
+                        **({} if experience is None else {"experience": experience}),
                         **({"workflow": args.workflow} if args.workflow else {})}, token=admin)
         run_id, tokens, watch = created["run_id"], created["tokens"], created["watch_tokens"]
         observer = created["observer_token"]
@@ -369,6 +404,10 @@ def main(argv=None):
                          "($WB_WORKFLOW, else the fixture's \"workflow\", else flywheel-v1); default: plain run")
     ap.add_argument("--adopt-policy", default=None, metavar="FILE",
                     help="JSON conditional adoption policy for the run (needs --workflow flywheel-v2)")
+    ap.add_argument("--import-experience", default=None, metavar="FILE",
+                    help="reviewed `handoff.py export` bundle for the new run (needs --workflow flywheel-v2)")
+    ap.add_argument("--import-sha256", default=None, metavar="HEX",
+                    help="SHA-256 of that file: the confirmation that you have read it")
     ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
     ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
     ap.add_argument("--nanopi-bin", default="nanopi")

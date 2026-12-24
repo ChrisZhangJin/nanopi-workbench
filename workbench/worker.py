@@ -10,7 +10,8 @@ Code runs (run.kind == "code"): V freezes the fixture's acceptance files and app
 the repo with `wb checkout`, applies the scripted patch for its attempt (bad, then good) and `wb submit-patch`;
 the runner hands the candidate to runner_code.py (docker-isolated; never runs candidate code on the host).
 Workflow runs (run.workflow set, flywheel-v1): V freezes plan {strategy, criteria} and adds a public verdict summary;
-E posts plan_ready (`wb submit-plan`, key item-<id>-plan; attempt 2 cites the latest evidence_ready seq) before
+E posts plan_ready (`wb submit-plan`, key item-<id>-plan; attempt 2 cites the latest evidence_ready seq; in a run
+with imported experience it first reads `wb record experience` and sends its experience_sha256) before
 its candidate; the candidate itself is still submitted with `wb submit-patch`, key item-<id>. Plan_ready writes no
 inbox item, so E's item stays open until its candidate is submitted and acked.
 """
@@ -168,7 +169,7 @@ def wf_contract(item):
         raise SystemExit(f"E item {item['id']} is not the next work item (next is {cur and cur.get('id')})")
     if not contract or contract.get("node") is None:
         raise SystemExit(f"E item {item['id']}: no workflow contract from the server; refusing to continue")
-    return contract
+    return {**contract, "experience": nxt.get("experience")}
 
 
 def ensure_e3(item, attempt, timeline, run=None):
@@ -176,14 +177,15 @@ def ensure_e3(item, attempt, timeline, run=None):
     item. E3 (resumed item, plan already posted) -> no re-planning. Anything else is an error."""
     contract = wf_contract(item)
     if contract["node"] == "E2":
-        submit_plan(item, attempt, timeline, run)
+        sha = wb("record", "experience")["experience_sha256"] if contract.get("experience") else None
+        submit_plan(item, attempt, timeline, run, sha)
         contract = wf_contract(item)
     if contract["node"] != "E3":
         raise SystemExit(f"E item {item['id']}: expected contract E3 before checkout, got {contract['node']}")
     print(f"contract E3 sha256={contract['sha256'][:12]} item={item['id']}", file=sys.stderr)
 
 
-def submit_plan(item, attempt, timeline, run=None):
+def submit_plan(item, attempt, timeline, run=None, experience_sha256=None):
     """Workflow E: plan_ready for this attempt. Attempt > 1 cites the latest evidence_ready seq and its change."""
     plan = dict(wf_cfg(run["code"]["fixture"] if run else "textstats")["plans"][attempt - 1])
     args = ["submit-plan", "--attempt", str(attempt), "--hypothesis", plan["hypothesis"],
@@ -191,6 +193,8 @@ def submit_plan(item, attempt, timeline, run=None):
     if attempt > 1:
         seqs = [e["seq"] for e in timeline["events"] if e["kind"] == "evidence_ready"]
         args += ["--changes", plan["changes"], "--evidence-seq", str(seqs[-1])]
+    if experience_sha256:
+        args += ["--experience-sha256", experience_sha256]
     return wb(*args, "--key", f"item-{item['id']}-plan")
 
 

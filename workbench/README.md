@@ -215,11 +215,34 @@ History is append-only, and none of these actions changes the candidate count or
 
 **Audit (read-only).** `GET /ui/runs/<id>/audit[?reveal=1]` (admin, or this run's observer) returns the frozen `policy`, its `evaluation` (`adopted` or `manual`) and the decision `actions`, each with `decided_by` `policy`, `human_relayed` or `runner`. Failed check codes and free text (`reason`, `human_reply`, `mode`) appear only with `reveal=1`; E sees none of them anywhere. The dashboard shows it under 轮次记录 as 采纳审计.
 
+## Experience hand-off between runs
+
+Each run has its own ledger, so lessons and open issues are carried over by hand, with the human in control. Without an import a run behaves as before, and approval rules never change.
+
+1. **Retrospective (optional).** When a run has ended (`adopted`, `rejected`, or `awaiting_decision` without `human_gate`), V records it once: `wb retro --json '{"lessons":[{"kind":"test_gap","attempt":1,"text":"..."}]}' --key retro`.
+2. **Export** (human, on the host; the ledger is opened read-only):
+
+   ```sh
+   python3 -B workbench/handoff.py export --source <root>/ledger.sqlite:<run_id> [--source ...] [--exclude ID ...] --out bundle.json
+   ```
+
+   The mode-600 bundle holds only lessons (this run's and the ones it imported) and open `shared` tickets; `v_only` tickets, ticket notes, task text, plans, patches, test output, verdict reasons, human replies, policies and tokens are never exported. Holdout copies (in lessons and non-E tickets) or a token fail the whole export (`export_unsafe`). Limits: 20 lessons, 20 issues, 32768 bytes; choose with `--exclude`, nothing is truncated.
+3. **Review.** Read `bundle.json`; delete or edit entries as you like, then take the hash of the file you approve: `sha256sum bundle.json`.
+4. **Import** into a new `flywheel-v2` code run. Giving the hash is the confirmation:
+
+   ```sh
+   resident_setup.py ... --workflow flywheel-v2 --import-experience bundle.json --import-sha256 <hex>
+   WB_WORKFLOW=flywheel-v2 WB_EXPERIENCE=bundle.json WB_EXPERIENCE_SHA256=<hex> ./wb-start.sh <task>
+   ```
+
+   (`WB_WORKFLOW` is not needed when the fixture already selects `flywheel-v2`.) Issues become new open `shared` tickets with `origin`; E reads the lessons with `wb record experience` and must send `--experience-sha256` with each `submit-plan`.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
 - `dashboard.html`: self-contained dashboard page served at `GET /ui` (token pasted into the page).
 - `wb`: stdlib CLI client (`WB_URL`, `WB_TOKEN` from env; prints JSON; never prints the token).
+- `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
@@ -250,4 +273,4 @@ cat <root>/observer.token        # dashboard token (never printed by the script)
 ./wb-start.sh stop durafmt       # stops the runner and server of that run; data kept
 ```
 
-Env: `WB_HOST` (default 127.0.0.1; for LAN access set it to this machine's LAN address), `WB_RUNS_DIR` (default `workbench-runs` next to the repository), `WB_MODEL_E`, `WB_MODEL_V`. A run root that already has a `pids` file is refused; a stopped old root gets a new timestamped directory. Thin wrapper over `resident_setup.py` (not modified).
+Env: `WB_HOST` (default 127.0.0.1; for LAN access set it to this machine's LAN address), `WB_RUNS_DIR` (default `workbench-runs` next to the repository), `WB_MODEL_E`, `WB_MODEL_V`. A run root that already has a `pids` file is refused; a stopped old root gets a new timestamped directory. `WB_EXPERIENCE` and `WB_EXPERIENCE_SHA256` are forwarded for an experience import (see above). Thin wrapper over `resident_setup.py`.

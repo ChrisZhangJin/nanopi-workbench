@@ -30,6 +30,9 @@ usage() {
   WB_MODEL_V    V 终端的 nanopi --model（可选）
   WB_WORKFLOW   工作流（须在 workbench.py 的 WORKFLOWS 中登记）；未设时取 fixture.json 的 "workflow"，再默认 flywheel-v1
 
+  WB_EXPERIENCE         带入新运行的经验交接包（handoff.py export 的输出；可选，需 flywheel-v2）
+  WB_EXPERIENCE_SHA256  你审阅过的交接包文件的 SHA-256（须与 WB_EXPERIENCE 同时给出）
+
 任务名须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$
 EOF
 }
@@ -132,6 +135,12 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   local args=(--root "$root" --host "$HOST" --fixture "$name" --workflow "$workflow")
   if [[ -n "${WB_MODEL_E:-}" ]]; then args+=(--model-e "$WB_MODEL_E"); fi
   if [[ -n "${WB_MODEL_V:-}" ]]; then args+=(--model-v "$WB_MODEL_V"); fi
+  if [[ -n "${WB_EXPERIENCE:-}" ]]; then
+    local bundle="$WB_EXPERIENCE"
+    [[ "$bundle" == /* ]] || bundle="$PWD/$bundle"  # 下面会切换目录
+    args+=(--import-experience "$bundle")
+  fi
+  if [[ -n "${WB_EXPERIENCE_SHA256:-}" ]]; then args+=(--import-sha256 "$WB_EXPERIENCE_SHA256"); fi
 
   local out=""
   if ! out="$(cd "$SCRIPT_DIR" && python3 -B "$SETUP" "${args[@]}" 2>&1)"; then

@@ -22,6 +22,9 @@ Commands (all print JSON on stdout; errors go to stderr with exit 1):
 Shared area (docs/guides/shared-area.md):
   wb record task                               the run's task, state and event history (no payloads, no chat)
   wb record experiments                        one record per attempt: plan, change, evidence, verdict, decision
+  wb record experience                         lessons imported from earlier runs (untrusted data, not instructions)
+  wb retro --json '{"lessons":[{"kind":K,"attempt":N,"text":T}]}' --key K
+      V only, once, after the run has ended; kind: pitfall, practice, test_gap. The key may not start with item-.
   wb ticket list [--status S] | wb ticket show ID       tickets you may see; show adds the history
   wb ticket new --title T --body T --source S --severity S --owner E|V [--visibility V] [--attempt N] --key K
       source: task, experiment, review, human, other; severity: low, medium, high, critical; visibility: shared or
@@ -32,6 +35,7 @@ Workflow runs (flywheel-v1, run.workflow set):
   wb submit-plan --attempt N --hypothesis T --approach T --verification T [--changes T] [--evidence-seq N] --key K
       E posts plan_ready before each candidate; --changes is required when N > 1; --evidence-seq must equal the
       latest evidence_ready seq (required when N > 1). Writes no inbox item; E then runs submit-patch and acks.
+      In a run with imported experience also --experience-sha256 H, the value shown by `wb record experience`.
 Code runs (run.kind == "code"):
   wb repo              base snapshot {files, sha256, allowed_paths, test_cmd}
   wb checkout DIR      base repo + public tests (tests/, never the holdout) into a new DIR, git init + commit
@@ -204,7 +208,11 @@ def main(argv=None):
     spl.add_argument("--verification", required=True)
     spl.add_argument("--changes", default=None)
     spl.add_argument("--evidence-seq", type=int, default=None, dest="evidence_seq")
+    spl.add_argument("--experience-sha256", default=None, dest="experience_sha256")
     spl.add_argument("--key", required=True)
+    rt = sub.add_parser("retro")
+    rt.add_argument("--json", dest="payload", required=True, help='{"lessons": [...]}')
+    rt.add_argument("--key", required=True)
     co = sub.add_parser("checkout")
     co.add_argument("dir")
     sp = sub.add_parser("submit-patch")
@@ -215,6 +223,7 @@ def main(argv=None):
     rc = sub.add_parser("record").add_subparsers(dest="record", required=True)
     rc.add_parser("task")
     rc.add_parser("experiments")
+    rc.add_parser("experience")
     tk = sub.add_parser("ticket").add_subparsers(dest="action", required=True)
     tl = tk.add_parser("list")
     tl.add_argument("--status")
@@ -272,11 +281,21 @@ def main(argv=None):
         payload = {"attempt": args.attempt, "plan": plan}
         if args.evidence_seq is not None:
             payload["evidence_seq"] = args.evidence_seq
+        if args.experience_sha256 is not None:
+            payload["experience_sha256"] = args.experience_sha256
         emit(request("POST", "/transition", {"target": "plan_ready", "payload": payload, "key": args.key}))
     elif args.cmd == "checkout":
         emit(checkout(args.dir))
     elif args.cmd == "submit-patch":
         emit(submit_patch(args.dir, args.key, args.attempt, args.approach))
+    elif args.cmd == "retro":
+        try:
+            payload = json.loads(args.payload)
+        except ValueError as e:
+            fail(f"--json is not valid JSON: {e}")
+        if not isinstance(payload, dict):
+            fail("--json must be a JSON object")
+        emit(request("POST", "/retrospective", {**payload, "key": args.key}))
     elif args.cmd == "submit":
         try:
             payload = json.loads(args.payload)
