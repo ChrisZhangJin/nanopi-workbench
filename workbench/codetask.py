@@ -378,9 +378,14 @@ def patch_paths(patch):
             if name != "/dev/null":
                 if not name.startswith(("a/", "b/")):
                     raise PatchError(f"unexpected file name {name[:80]!r}")
+                if "\r" in name or " " in name:
+                    raise PatchError(f"unsupported file name {name[:80]!r}")
                 paths.add(name[2:])
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            paths.add(line.split(" ", 2)[2])
+            name = line.split(" ", 2)[2]
+            if "\r" in name:
+                raise PatchError(f"unsupported file name {name[:80]!r}")
+            paths.add(name)
         elif in_header and line.startswith(("new file mode ", "deleted file mode ", "old mode ", "new mode ",
                                             "index ")):
             _check_mode(line)
