@@ -17,6 +17,7 @@ usage() {
 用法:
   ./wb-start.sh <任务名>         启动一次 E/V 运行（固件: fixtures/<任务名>/）
   ./wb-start.sh stop <任务名>    停止该任务的运行进程（数据保留）
+  ./wb-start.sh stop <任务名> --force  收尾未结束（wrapup_pending）时仍然停止
   ./wb-start.sh -h               显示本帮助
 
 启动后直接运行（绝对路径，任意目录均可）:
@@ -30,7 +31,7 @@ usage() {
   WB_MODEL_V    V 终端的 nanopi --model（可选）
   WB_WORKFLOW   工作流（须在 workbench.py 的 WORKFLOWS 中登记）；未设时取 fixture.json 的 "workflow"，再默认 flywheel-v1
 
-  WB_EXPERIENCE         带入新运行的经验交接包（handoff.py export 的输出；可选，需 flywheel-v2）
+  WB_EXPERIENCE         带入新运行的经验交接包（handoff.py export 的输出；可选，需 flywheel-v2 或 v3）
   WB_EXPERIENCE_SHA256  你审阅过的交接包文件的 SHA-256（须与 WB_EXPERIENCE 同时给出）
 
 任务名须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$
@@ -174,7 +175,7 @@ do_stop() {
   check_name "$name"
   local act=""
   act="$(active_root "$name")" || die "任务 $name 没有运行中的记录（无 pids 文件），无需停止；运行目录: $RUNS_DIR/$name"
-  python3 -B "$SETUP" --stop "$act"
+  python3 -B "$SETUP" --stop "$act" "${@:2}"
 }
 
 case "${1:-}" in
@@ -187,8 +188,8 @@ case "${1:-}" in
     exit 2
     ;;
   stop)
-    [[ $# -eq 2 ]] || die "用法: ./wb-start.sh stop <任务名>"
-    do_stop "$2"
+    [[ $# -eq 2 || ($# -eq 3 && "$3" == "--force") ]] || die "用法: ./wb-start.sh stop <任务名> [--force]"
+    do_stop "${@:2}"
     ;;
   *)
     [[ $# -eq 1 ]] || die "用法: ./wb-start.sh <任务名>（或 stop <任务名> / -h）"

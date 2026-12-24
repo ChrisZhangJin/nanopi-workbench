@@ -4,7 +4,7 @@
 The server never launches or pushes to agents. Clients pull GET /inbox, act, then POST /ack.
 Usage: WB_ADMIN_TOKEN=... python3 workbench.py <db_path> [port]   (port 0 = ephemeral; printed on stdout)
 """
-import hashlib, hmac, json, os, re, sqlite3, sys, threading, time, uuid
+import hashlib, hmac, json, os, re, shlex, sqlite3, sys, threading, time, uuid
 from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
@@ -50,6 +50,10 @@ RERUN_LIMIT = 3  # per candidate
 HUMAN_GATES = ("v_relay",)
 RELAY_SCOPE = "relay_human_decision"
 RELAY_LABEL = "由 V 转述的人工决定（服务器无法核实是否出自本人）"
+# post-adoption wrap-up (flywheel-v3): V's work item kinds and the unfinished states each one covers
+WRAPUP_ITEMS = {"wrapup": ("record", "draft"), "wrapup_approval": ("awaiting_approval",)}
+WRAPUP_OPEN = ("record", "draft", "awaiting_approval")
+WRAPUP_DECISIONS = {"approve": "approved", "reject": "rejected", "revise": "draft"}
 DECISION_EVENTS = ("adopted", "rejected", "decision_rejected")
 # events that only a human decision produces: any of them in a run rules out a later automatic adoption
 HUMAN_EVENTS = DECISION_EVENTS + ("decision_deferred", "decision_resumed", "supplement_requested",
@@ -91,7 +95,9 @@ SUITES = ("public", "holdout")
 HANDOFF_MAX_TRIES = 5
 # opt-in versioned workflows (code runs only). Registry file workflow/<id>.json; contracts in workflow/contracts/.
 WORKFLOW_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow")
-WORKFLOWS = ("flywheel-v1", "flywheel-v2")
+WORKFLOWS = ("flywheel-v1", "flywheel-v2", "flywheel-v3")
+# workflows with adoption policy and experience import
+EXPERIENCE_WORKFLOWS = ("flywheel-v2", "flywheel-v3")
 # fields of a public suite result E may see; the holdout is reduced to {passed, run, failed}
 E_SUITE_FIELDS = ("status", "exit_code", "run", "failures", "errors", "skipped", "duration_s", "timed_out",
                   "output_sha256", "output_bytes", "output_tail", "reason")
@@ -108,9 +114,9 @@ CONTRACT_STEPS = {("E", "acceptance_frozen"): "E2", ("E", "verdict_fail"): "E2",
                   ("E", "decision_rejected"): "E2",
                   ("V", "new"): "V2", ("V", "evidence_ready"): "V4", ("runner", "candidate_ready"): "V3"}
 # workflows with a human-review contract: the node served to V in awaiting_decision, only for runs with human_gate
-GATE_CONTRACT_NODES = {"flywheel-v2": "H"}
+GATE_CONTRACT_NODES = {"flywheel-v2": "H", "flywheel-v3": "H"}
 # workflows whose contracts must pass validate_contract on every load (v1 templates predate 交接)
-VALIDATED_WORKFLOWS = ("flywheel-v2",)
+VALIDATED_WORKFLOWS = ("flywheel-v2", "flywheel-v3")
 CONTRACT_HEADINGS = ("目的", "输入", "必须产出", "完成标准", "禁止事项", "阻塞时如何报告", "交接")
 
 # shared-area tickets: allowed values, UTF-8 byte limits and status moves (docs/guides/shared-area.md)
@@ -196,6 +202,12 @@ CREATE TRIGGER IF NOT EXISTS retrospectives_no_update BEFORE UPDATE ON retrospec
   BEGIN SELECT RAISE(ABORT, 'retrospectives is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS retrospectives_no_delete BEFORE DELETE ON retrospectives
   BEGIN SELECT RAISE(ABORT, 'retrospectives is append-only'); END;
+CREATE TABLE IF NOT EXISTS wrapup_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  op TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, draft BLOB, bundle BLOB, at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS wrapup_events_no_update BEFORE UPDATE ON wrapup_events
+  BEGIN SELECT RAISE(ABORT, 'wrapup_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS wrapup_events_no_delete BEFORE DELETE ON wrapup_events
+  BEGIN SELECT RAISE(ABORT, 'wrapup_events is append-only'); END;
 """
 
 
@@ -512,6 +524,7 @@ class Ledger:
     def __init__(self, path, admin_token="", notifications=False):
         self.notifications = notifications
         self.admin_token = admin_token
+        self.path = os.path.abspath(path)  # for handoff.read_source and the commands handed to the human
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
@@ -687,15 +700,16 @@ class Ledger:
         same commit. kind "code" loads fixtures/<fixture>: base repo snapshot (capped, sha256) + TASK.md.
         workflow (code runs only) freezes {id, version, sha256} of the registry and contracts at creation.
         human_gate="v_relay" (code runs only): awaiting_decision is not terminal; V relays the human's decision.
-        adopt_policy (kind code, flywheel-v2, v_relay only) is validated and frozen here; nothing changes it later.
-        experience (kind code, flywheel-v2 only): a confirmed wb-experience/1 bundle, stored with the run and its
+        adopt_policy (kind code, flywheel-v2/v3, v_relay only) is validated and frozen here; nothing changes it later.
+        experience (kind code, flywheel-v2/v3 only): a confirmed wb-experience/1 bundle, stored with the run and its
         issues opened as shared tickets in the same commit."""
         if type(max_candidates) is not int or max_candidates < 1:
             raise WBError(400, "max_candidates must be a positive int")
         imported = None
         if experience is not None:
-            if kind != "code" or workflow != "flywheel-v2":
-                raise WBError(400, "experience_unsupported_run: experience needs a code run with workflow flywheel-v2")
+            if kind != "code" or workflow not in EXPERIENCE_WORKFLOWS:
+                raise WBError(400, "experience_unsupported_run: experience needs a code run with workflow "
+                                   "flywheel-v2 or flywheel-v3")
             problem = experience_problem(experience)
             if problem:
                 raise WBError(400, f"experience_invalid: {problem}")
@@ -709,9 +723,9 @@ class Ledger:
             task = spec["task"]
         elif kind != "toy":
             raise WBError(400, "kind must be toy or code")
-        if adopt_policy is not None and (kind != "code" or workflow != "flywheel-v2" or human_gate != "v_relay"):
+        if adopt_policy is not None and (kind != "code" or workflow not in EXPERIENCE_WORKFLOWS or human_gate != "v_relay"):
             raise WBError(400, "policy_unsupported_run: adopt_policy needs a code run with workflow "
-                               "flywheel-v2 and human_gate v_relay")
+                               "flywheel-v2 or flywheel-v3 and human_gate v_relay")
         frozen = None
         if workflow is not None:
             if kind != "code":
@@ -887,6 +901,8 @@ class Ledger:
                                      and self._gate(row, t)]
                     if work["kind"] in ("awaiting_decision", "decision_deferred") and row["state"] == work["kind"]:
                         out["decision"] = self._decision_brief(run, row)
+                    if work["kind"] in WRAPUP_ITEMS:
+                        out["wrapup"] = self._wrapup_view(run)
                     if row["experience"] is not None and role in ("E", "V"):  # counts only, never the content
                         bundle = json.loads(row["experience"])
                         out["experience"] = {"lessons": len(bundle["lessons"]), "issues": len(bundle["issues"]),
@@ -905,7 +921,7 @@ class Ledger:
                 run, role, _ = self._auth(token, mutating=True)
                 if type(item_id) is not int:
                     raise WBError(400, "item id must be an int")
-                r = self.db.execute("SELECT id, kind FROM inbox WHERE id=? AND run_id=? AND role=?",
+                r = self.db.execute("SELECT id, kind, acked FROM inbox WHERE id=? AND run_id=? AND role=?",
                                     (item_id, run, role)).fetchone()
                 if r is None:  # unknown, or another role's item: same answer either way
                     raise WBError(404, "no such inbox item")
@@ -913,6 +929,8 @@ class Ledger:
                     raise WBError(400, "人工决定尚未提交，不能 ack：请等人在 TUI 中回答后提交 human_decision")
                 if r["kind"] == "decision_deferred" and self._row(run)["state"] == "decision_deferred":
                     raise WBError(400, "决定已暂缓，不能 ack：请结束本回合，等人要求恢复或驳回")
+                if not r["acked"] and self._wrap(run).get("status") in WRAPUP_ITEMS.get(r["kind"], ()):
+                    raise WBError(400, "wrapup_pending: 收尾未完成，不能 ack：请用 wb wrapup record / propose / decide")
                 self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (item_id,))
                 self.db.commit()
                 self._touch(run, role, "ack", item_id)
@@ -927,7 +945,8 @@ class Ledger:
         m = re.fullmatch(r"item-([0-9]+)", key or "")
         if m:
             # a pending decision item is only closed by human_decision, whatever key an earlier submit used
-            self.db.execute("UPDATE inbox SET acked=1 WHERE id=? AND run_id=? AND role=? AND info=0 AND NOT "
+            self.db.execute("UPDATE inbox SET acked=1 WHERE id=? AND run_id=? AND role=? AND info=0 AND "
+                            "kind NOT IN ('wrapup','wrapup_approval') AND NOT "
                             "(kind IN ('awaiting_decision','decision_deferred') AND "
                             "(SELECT state FROM runs WHERE id=inbox.run_id)=inbox.kind)", (int(m.group(1)), run, role))
 
@@ -1055,14 +1074,21 @@ class Ledger:
                         "('awaiting_decision','decision_deferred')) OR "
                         "(role='runner' AND kind='supplement_requested'))", (run,))
                 self._route(run, event, seq)
+                adopted_seq = seq if event == "adopted" else None
                 if adopt:  # recorded after awaiting_decision; no decision item and no handoff notice
                     state = "adopted"
                     cand = self._last_event(run, "candidate_ready")[1]
                     self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run))
-                    self._event(run, state, "policy", {
+                    adopted_seq = self._event(run, state, "policy", {
                         "decision": "adopt", "decided_by": "policy", "policy_sha256": adopt["sha256"],
                         "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
                         "evidence_seq": self._last_event(run, "evidence_ready")[0], "label": ADOPT_LABEL})
+                if adopted_seq and wf and json.loads(row["workflow"])["id"] == "flywheel-v3":
+                    cand = self._last_event(run, "candidate_ready")[1]
+                    self._wrap_event(run, "open", "record", {"adopted": {
+                        "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+                        "evidence_seq": self._last_event(run, "evidence_ready")[0]}})
+                    self._wrap_item(run, "wrapup", adopted_seq)
                 if state in ("awaiting_decision", "decision_deferred") and row["human_gate"]:  # V's TUI, the human
                     self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)",
                                     (run, "V", seq, state))
@@ -1319,6 +1345,9 @@ class Ledger:
         step = CONTRACT_STEPS.get((role, row["state"]))
         if step is None and role == "V" and row["state"] == "awaiting_decision" and row["human_gate"]:
             step = GATE_CONTRACT_NODES.get(frozen["id"])
+        if step is None and role == "V" and row["state"] == "adopted" and \
+                self._wrap(row["id"]).get("status") in WRAPUP_OPEN:
+            step = "V5"
         if step is None:
             return None
         wf = load_workflow(frozen["id"])
@@ -1571,6 +1600,25 @@ class Ledger:
                 out[attempt] = (out[attempt][0], verdict if verdict in ("pass", "fail") else None)
         return out
 
+    def _lessons(self, run, lessons):
+        """The stored form of retrospective lessons, or the refusal. Writes nothing."""
+        if not isinstance(lessons, list) or not 1 <= len(lessons) <= 10:
+            raise WBError(400, "retro_invalid: lessons must be a list of 1 to 10 entries")
+        rounds, stored = self._rounds(run), []
+        for x in lessons:
+            if (not isinstance(x, dict) or set(x) != {"kind", "attempt", "text"}
+                    or x["kind"] not in LESSON_KINDS or not _short_text(x["text"], LESSON_BYTES)):
+                raise WBError(400, f"retro_invalid: each lesson is exactly kind ({', '.join(LESSON_KINDS)}), "
+                                   f"attempt and a non-empty text of at most {LESSON_BYTES} bytes")
+            if type(x["attempt"]) is not int or x["attempt"] not in rounds:
+                raise WBError(400, "retro_invalid: attempt must be an attempt with evidence_ready")
+            seq, verdict = rounds[x["attempt"]]
+            stored.append({**x, "evidence_seq": seq, "verdict": verdict})
+        markers = self._run_markers(run)
+        if any(_has_marker(x["text"], markers) for x in stored):
+            raise WBError(400, "retro_holdout: a lesson contains holdout content")
+        return stored
+
     def retrospective(self, token, request):
         """V's one structured retrospective of a finished run. Not an event: it changes no state and no inbox."""
         with self.lock:
@@ -1586,26 +1634,14 @@ class Ledger:
             prior = self._replay(run, role, key, fingerprint)
             if prior is not None:
                 return prior
+            if self._wrap(run):
+                raise WBError(409, "retro_via_wrapup: 收尾运行的复盘随 wb wrapup record 提交")
             row = self._row(run)
             if not run_finished(row["state"], row["human_gate"]):
                 raise WBError(409, "run_not_finished: a retrospective needs a finished run")
             if self.db.execute("SELECT 1 FROM retrospectives WHERE run_id=?", (run,)).fetchone():
                 raise WBError(409, "retro_exists: this run already has a retrospective")
-            if not isinstance(lessons, list) or not 1 <= len(lessons) <= 10:
-                raise WBError(400, "retro_invalid: lessons must be a list of 1 to 10 entries")
-            rounds, stored = self._rounds(run), []
-            for x in lessons:
-                if (not isinstance(x, dict) or set(x) != {"kind", "attempt", "text"}
-                        or x["kind"] not in LESSON_KINDS or not _short_text(x["text"], LESSON_BYTES)):
-                    raise WBError(400, f"retro_invalid: each lesson is exactly kind ({', '.join(LESSON_KINDS)}), "
-                                       f"attempt and a non-empty text of at most {LESSON_BYTES} bytes")
-                if type(x["attempt"]) is not int or x["attempt"] not in rounds:
-                    raise WBError(400, "retro_invalid: attempt must be an attempt with evidence_ready")
-                seq, verdict = rounds[x["attempt"]]
-                stored.append({**x, "evidence_seq": seq, "verdict": verdict})
-            markers = self._run_markers(run)
-            if any(_has_marker(x["text"], markers) for x in stored):
-                raise WBError(400, "retro_holdout: a lesson contains holdout content")
+            stored = self._lessons(run, lessons)
             self.db.commit()  # as in _write_ticket: a pending activity marker must not depend on this write
             result = {"ok": True, "lessons": len(stored)}
             try:
@@ -1716,13 +1752,35 @@ class Ledger:
             if _has_marker(text, markers):
                 raise WBError(400, f"{name} contains holdout content")
 
+    def _new_ticket(self, run, role, fields):
+        """The stored payload of a new ticket, or the refusal (the holdout check is the caller's)."""
+        self._ticket_fields(fields, (*TICKET_REQUIRED, "visibility", "attempt"))
+        if role == "E" and fields.get("visibility") == "v_only":
+            raise WBError(403, "E may not create v_only tickets")
+        for name in TICKET_REQUIRED:
+            if name not in fields:
+                raise WBError(400, f"{name} is required")
+            self._ticket_value(name, fields[name])
+        visibility = fields.get("visibility", "shared" if role == "E" else "v_only")
+        self._ticket_value("visibility", visibility)
+        if fields["owner"] == "E" and visibility == "v_only":
+            raise WBError(400, "a ticket owned by E must be shared")
+        attempt = fields.get("attempt")
+        if attempt is not None and (type(attempt) is not int or
+                                    attempt not in [x["attempt"] for x in self._experiments(run)]):
+            raise WBError(400, "attempt must be the number of an existing attempt")
+        return {**fields, "visibility": visibility, "attempt": attempt}
+
+    def _ticket_event(self, run, tid, op, actor, payload):
+        self.db.execute("INSERT INTO ticket_events(run_id,ticket_id,op,actor,payload,at) VALUES(?,?,?,?,?,?)",
+                        (run, tid, op, actor, json.dumps(payload, sort_keys=True), time.time()))
+
     def _write_ticket(self, run, role, tid, op, payload, key, fingerprint, status):
         """One ticket_events row and its idempotency result in one commit."""
         self.db.commit()  # a pending dashboard activity marker (_touch) must not depend on this write
         result = {"ok": True, "id": tid, "status": status}
         try:
-            self.db.execute("INSERT INTO ticket_events(run_id,ticket_id,op,actor,payload,at) VALUES(?,?,?,?,?,?)",
-                            (run, tid, op, role, json.dumps(payload, sort_keys=True), time.time()))
+            self._ticket_event(run, tid, op, role, payload)
             self._remember(run, role, key, fingerprint, result)
             self.db.commit()
         except Exception:
@@ -1735,29 +1793,14 @@ class Ledger:
     def create_ticket(self, token, fields, key):
         with self.lock:
             run, role, _ = self._ticket_writer(token)
-            self._ticket_fields(fields, (*TICKET_REQUIRED, "visibility", "attempt"))
-            if role == "E" and fields.get("visibility") == "v_only":
-                raise WBError(403, "E may not create v_only tickets")
-            for name in TICKET_REQUIRED:
-                if name not in fields:
-                    raise WBError(400, f"{name} is required")
-                self._ticket_value(name, fields[name])
-            visibility = fields.get("visibility", "shared" if role == "E" else "v_only")
-            self._ticket_value("visibility", visibility)
-            if fields["owner"] == "E" and visibility == "v_only":
-                raise WBError(400, "a ticket owned by E must be shared")
-            attempt = fields.get("attempt")
-            if attempt is not None and (type(attempt) is not int or
-                                        attempt not in [x["attempt"] for x in self._experiments(run)]):
-                raise WBError(400, "attempt must be the number of an existing attempt")
+            payload = self._new_ticket(run, role, fields)
             self._ticket_value("key", key)
             fingerprint = json.dumps(["ticket", "create", fields], sort_keys=True)
             prior = self._replay(run, role, key, fingerprint)
             if prior is not None:
                 return prior
-            self._refuse_holdout(run, role, visibility, {k: fields[k] for k in ("title", "body")})
-            return self._write_ticket(run, role, uuid.uuid4().hex[:12], "create",
-                                      {**fields, "visibility": visibility, "attempt": attempt}, key, fingerprint, "open")
+            self._refuse_holdout(run, role, payload["visibility"], {k: fields[k] for k in ("title", "body")})
+            return self._write_ticket(run, role, uuid.uuid4().hex[:12], "create", payload, key, fingerprint, "open")
 
     def tickets(self, token, status=None):
         """Tickets the caller may see, in creation order, without history; optionally only one status."""
@@ -1808,6 +1851,9 @@ class Ledger:
             if old == "closed":
                 raise WBError(400, "ticket is closed")
             if new is not None:
+                wrap = self._wrap(run) if role == "V" else {}
+                if wrap.get("status") in WRAPUP_OPEN and wrap.get("goal_source") == f"I:{run}/{ticket_id}":
+                    raise WBError(409, "wrapup_state: 这是下一轮的目标单，收尾结束前 V 不能改它的状态")
                 who = TICKET_MOVES.get((old, new))
                 if who is None:
                     raise WBError(400, f"invalid ticket transition {old} -> {new}")
@@ -1815,6 +1861,296 @@ class Ledger:
                     raise WBError(403, f"{role} may not move a ticket from {old} to {new}")
             self._refuse_holdout(run, role, t["visibility"], {k: v for k, v in fields.items() if k == "note"})
             return self._write_ticket(run, role, ticket_id, "update", fields, key, fingerprint, new or old)
+
+    # --- post-adoption wrap-up (flywheel-v3): append-only wrapup_events, no events and no state change ------
+    def _wrap(self, run):
+        """The wrap-up folded from wrapup_events ({} without one): later payload keys win; draft and bundle are the
+        latest proposal's bytes."""
+        out = {}
+        for r in self.db.execute("SELECT status,payload,draft,bundle FROM wrapup_events WHERE run_id=? ORDER BY seq",
+                                 (run,)):
+            out.update(json.loads(r["payload"]), status=r["status"])
+            if r["draft"] is not None:
+                out.update(draft=r["draft"], bundle=r["bundle"])
+        return out
+
+    def _wrap_event(self, run, op, status, payload, draft=None, bundle=None):
+        self.db.execute("INSERT INTO wrapup_events(run_id,op,status,payload,draft,bundle,at) VALUES(?,?,?,?,?,?,?)",
+                        (run, op, status, json.dumps(payload, sort_keys=True), draft, bundle, time.time()))
+
+    def _wrap_item(self, run, kind, event_seq):
+        self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)", (run, "V", event_seq, kind))
+
+    def _wrap_turn(self, run, kind, following=None):
+        """Ack V's current `kind` item and open the following one for the same adopted event."""
+        r = self.db.execute("SELECT id,event_seq FROM inbox WHERE run_id=? AND role='V' AND kind=? AND acked=0",
+                            (run, kind)).fetchone()
+        self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (r["id"],))
+        if following:
+            self._wrap_item(run, following, r["event_seq"])
+
+    def _wrap_command(self, run, command, *extra):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrapup.py")
+        return shlex.join(["python3", "-B", script, command, "--ledger", self.path, "--run", run, *extra])
+
+    def _wrap_round(self, run):
+        m = re.match(r"# 任务（第 ([0-9]+) 轮）", self._row(run)["task"])
+        return int(m.group(1)) + 1 if m else 1
+
+    def _wrapup_view(self, run):
+        import handoff  # here: handoff imports this module
+        wrap = self._wrap(run)
+        status = wrap["status"]
+        out = {"status": status, "adopted": wrap["adopted"]}
+        if status == "record":
+            tickets = self._visible_tickets(run, SCOPES["V"]).values()
+            out["tickets"] = [{k: v for k, v in t.items() if k != "history"} for t in tickets]
+            out["attempts"] = sorted(self._rounds(run))
+        elif status == "draft":
+            _, lessons, issues = handoff.merge([handoff.read_source(f"{self.path}:{run}")])
+            out["round"] = self._wrap_round(run)
+            out["candidates"] = ([{"source": f"L:{x['id']}", "data": x} for x in lessons] +
+                                 [{"source": f"I:{x['source_run']}/{x['id']}", "data": x} for x in issues.values()])
+            out["revision"] = None
+            if "revision_reason" in wrap:
+                out["revision"] = {"reason": wrap["revision_reason"], "goal_source": wrap.get("goal_source"),
+                                   "previous_draft": wrap["draft"].decode("utf-8")}
+        else:
+            out.update(draft_sha256=wrap["draft_sha256"], bundle_sha256=wrap["bundle_sha256"],
+                       show_command=self._wrap_command(run, "show"))
+            if status == "awaiting_approval":
+                bundle = json.loads(wrap["bundle"])
+                sources = ([f"L:{x['id']}" for x in bundle["lessons"]] +
+                           [f"I:{x['source_run']}/{x['id']}" for x in bundle["issues"]])
+                out.update(draft=wrap["draft"].decode("utf-8"), items=wrap["items"], excluded=wrap["excluded"],
+                           unselected=[s for s in sources if s not in wrap["items"]],
+                           goal_source=wrap.get("goal_source"))
+        return out
+
+    def _wrap_v(self, token, mutating=True):
+        run, role, _ = self._auth(token, mutating=mutating)
+        if role != "V":
+            raise WBError(403, f"{role} may not use the wrap-up")
+        return run
+
+    def _wrap_present(self, run):
+        wrap = self._wrap(run)
+        if not wrap:
+            raise WBError(404, "wrapup_none: 本运行没有收尾记录（未采纳或不是 flywheel-v3）")
+        return wrap
+
+    def _wrap_state(self, run, status, key=None):
+        """The wrap-up, which must be in `status`; with key, it must be that of the current work item."""
+        wrap = self._wrap_present(run)
+        if wrap["status"] != status:
+            raise WBError(409, f"wrapup_state: 当前状态是 {wrap['status']}，不接受这一步")
+        if key is not None:
+            kind = next(k for k, states in WRAPUP_ITEMS.items() if status in states)
+            r = self.db.execute("SELECT id FROM inbox WHERE run_id=? AND role='V' AND kind=? AND acked=0",
+                                (run, kind)).fetchone()
+            if r is None or key != f"item-{r['id']}":
+                raise WBError(400, "wrapup_invalid: key must be item-<id> of the current work item")
+        return wrap
+
+    def _has_token(self, texts):
+        tokens = [r["token"].lower() for r in self.db.execute("SELECT token FROM tokens")]
+        return any(t in text.lower() for text in texts for t in tokens)
+
+    @staticmethod
+    def _wrap_need(ok, msg):
+        if not ok:
+            raise WBError(400, f"wrapup_invalid: {msg}")
+
+    def _wrap_commit(self, run, key, fingerprint, result, write):
+        """All rows of one accepted wrap-up request and its idempotency result, in one commit."""
+        self.db.commit()  # as in _write_ticket
+        try:
+            write()
+            self._remember(run, "V", key, fingerprint, result)
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return result
+
+    def wrapup(self, token):
+        with self.lock:
+            run = self._wrap_v(token, mutating=False)
+            self._wrap_present(run)
+            return self._wrapup_view(run)
+
+    def wrapup_record(self, token, request):
+        """Close and open tickets and store the retrospective, all or nothing."""
+        need = self._wrap_need
+        with self.lock:
+            run = self._wrap_v(token)
+            need(isinstance(request, dict) and set(request) == {"close", "new", "lessons", "key"},
+                 "the request takes exactly close, new, lessons and key")
+            close, new, lessons, key = (request[k] for k in ("close", "new", "lessons", "key"))
+            need(_short_text(key, sys.maxsize) and not re.fullmatch(r"item-[0-9]+", key),
+                 "key must be a non-empty string other than item-<number>")
+            need(isinstance(close, list) and len(close) <= 20 and
+                 all(isinstance(x, dict) and set(x) == {"id", "note"} and isinstance(x["id"], str) for x in close),
+                 "close must be a list of at most 20 {id, note}")
+            need(len({x["id"] for x in close}) == len(close), "close names a ticket twice")
+            need(isinstance(new, list) and len(new) <= 10, "new must be a list of at most 10 tickets")
+            need(isinstance(lessons, list) and 1 <= len(lessons) <= 10, "lessons must be a list of 1 to 10")
+            fingerprint = json.dumps(["wrapup_record", close, new, lessons], sort_keys=True)
+            prior = self._replay(run, "V", key, fingerprint)
+            if prior is not None:
+                return prior
+            evidence_seq = self._wrap_state(run, "record")["adopted"]["evidence_seq"]
+            for x in close:
+                t = self._find_ticket(run, SCOPES["V"], x["id"])
+                if t["status"] == "closed":
+                    raise WBError(400, "ticket is closed")
+                self._ticket_value("note", x["note"])
+                self._refuse_holdout(run, "V", t["visibility"], {"note": x["note"]})
+            created = []
+            for fields in new:
+                payload = self._new_ticket(run, "V", fields)
+                self._refuse_holdout(run, "V", payload["visibility"], {k: fields[k] for k in ("title", "body")})
+                created.append((uuid.uuid4().hex[:12], payload))
+            stored = self._lessons(run, lessons)
+
+            def write():
+                for x in close:
+                    self._ticket_event(run, x["id"], "update", "V",
+                                       {"status": "closed", "note": x["note"], "evidence_seq": evidence_seq})
+                for tid, payload in created:
+                    self._ticket_event(run, tid, "create", "V", payload)
+                self.db.execute("INSERT INTO retrospectives(run_id,lessons,at) VALUES(?,?,?)",
+                                (run, json.dumps(stored, sort_keys=True), time.time()))
+                self._wrap_event(run, "record", "draft", {})
+            result = {"ok": True, "status": "draft", "closed": len(close), "created": [tid for tid, _ in created],
+                      "lessons": len(stored)}
+            return self._wrap_commit(run, key, fingerprint, result, write)
+
+    def wrapup_propose(self, token, request):
+        """Build the bundle and render the draft of V's proposal; both byte strings are stored for the human."""
+        import handoff  # here: handoff and nexttask import this module
+        import nexttask
+        need = self._wrap_need
+        with self.lock:
+            run = self._wrap_v(token)
+            need(isinstance(request, dict) and set(request) == {"items", "exclude", "proposal", "key"},
+                 "the request takes exactly items, exclude, proposal and key")
+            items, exclude, proposal, key = (request[k] for k in ("items", "exclude", "proposal", "key"))
+            need(isinstance(key, str) and re.fullmatch(r"item-[0-9]+", key), "key must be item-<id>")
+            need(isinstance(items, list) and 1 <= len(items) <= 10 and
+                 all(_short_text(x, sys.maxsize) for x in items), "items must be a list of 1 to 10 source ids")
+            need(isinstance(exclude, list) and all(_short_text(x, sys.maxsize) for x in exclude),
+                 "exclude must be a list of ids")
+            need(isinstance(proposal, dict) and "selection_sha256" not in proposal,
+                 "proposal must be an object without selection_sha256")
+            fingerprint = json.dumps(["wrapup_propose", items, exclude, proposal], sort_keys=True)
+            prior = self._replay(run, "V", key, fingerprint)
+            if prior is not None:
+                return prior
+            wrap = self._wrap_state(run, "draft", key)
+            need(proposal.get("round") == self._wrap_round(run), "proposal.round is not the round of GET /wrapup")
+            goal_source = wrap.get("goal_source")
+            if goal_source:
+                goal = proposal.get("goal")
+                sources = goal.get("sources") if isinstance(goal, dict) else None
+                need(goal_source in items and isinstance(sources, list) and goal_source in sources
+                     and goal_source.rpartition("/")[2] not in exclude,
+                     f"the goal ticket {goal_source} must be in items and proposal.goal.sources, not excluded")
+            try:
+                raw = canonical_bundle(handoff.build([handoff.read_source(f"{self.path}:{run}")], exclude))
+                digest = hashlib.sha256(raw).hexdigest()
+                selection = nexttask.select(nexttask.load_bundle(raw, digest), digest, items)
+                selected = hashlib.sha256(canonical_bundle(selection)).hexdigest()
+                try:
+                    filled = canonical_bundle({**proposal, "selection_sha256": selected})
+                except UnicodeEncodeError:
+                    raise WBError(400, "proposal_invalid: not valid Unicode text")
+                checked = nexttask.load_proposal(filled, selected, set(items))
+            except (handoff.ExportError, nexttask.TaskError) as e:
+                raise WBError(400, str(e))
+            texts, pending = [], [proposal]
+            while pending:
+                value = pending.pop()
+                if isinstance(value, str):
+                    texts.append(value)
+                elif isinstance(value, (dict, list)):
+                    pending.extend(value.values() if isinstance(value, dict) else value)
+            markers = self._run_markers(run)
+            if any(_has_marker(text, markers) for text in texts):
+                raise WBError(400, "wrapup_holdout: the proposal contains holdout content")
+            if self._has_token(texts):
+                raise WBError(400, "export_unsafe: the proposal contains a token")
+            draft = nexttask.render(selection, selected, checked)
+            result = {"ok": True, "status": "awaiting_approval", "draft_sha256": hashlib.sha256(draft).hexdigest(),
+                      "bundle_sha256": digest, "show_command": self._wrap_command(run, "show")}
+
+            def write():
+                self._wrap_event(run, "propose", "awaiting_approval",
+                                 {"items": items, "excluded": exclude, "draft_sha256": result["draft_sha256"],
+                                  "bundle_sha256": digest}, draft, raw)
+                self._wrap_turn(run, "wrapup", "wrapup_approval")
+            return self._wrap_commit(run, key, fingerprint, result, write)
+
+    def wrapup_decide(self, token, request):
+        """V relays the human's approve / reject / revise. Approval is a ledger record only."""
+        need = self._wrap_need
+        with self.lock:
+            run = self._wrap_v(token)
+            names = {"decision", "human_reply", "reason", "draft_sha256", "bundle_sha256", "key"}
+            need(isinstance(request, dict) and names <= set(request) <= names | {"goal"},
+                 "the request takes exactly decision, human_reply, reason, draft_sha256, bundle_sha256, key "
+                 "and, for revise, goal")
+            decision, reply, reason, key = (request[k] for k in ("decision", "human_reply", "reason", "key"))
+            hashes = {k: request[k] for k in ("draft_sha256", "bundle_sha256")}
+            need(isinstance(key, str) and re.fullmatch(r"item-[0-9]+", key), "key must be item-<id>")
+            need(isinstance(decision, str) and decision in WRAPUP_DECISIONS, "decision: approve, reject or revise")
+            need(_short_text(reply, 4096), "human_reply must be the human's words (non-empty, at most 4096 bytes)")
+            need(isinstance(reason, str) and len(reason.encode("utf-8", "surrogatepass")) <= 2048,
+                 "reason must be a string of at most 2048 bytes")
+            need(decision == "approve" or reason.strip(), "reject and revise need a reason")
+            need(all(isinstance(x, str) for x in hashes.values()), "the hashes must be strings")
+            has_goal, goal = "goal" in request, request.get("goal")
+            need(not has_goal or decision == "revise" and isinstance(goal, dict) and set(goal) == {"title", "body"},
+                 "goal is {title, body}, with revise only")
+            fingerprint = json.dumps(["wrapup_decide", {k: v for k, v in request.items() if k != "key"}],
+                                     sort_keys=True)
+            prior = self._replay(run, "V", key, fingerprint)
+            if prior is not None:
+                return prior
+            wrap = self._wrap_state(run, "awaiting_approval", key)
+            if any(wrap[k] != v for k, v in hashes.items()):
+                raise WBError(409, "wrapup_stale: 哈希与当前草稿不一致：请重新 wb wrapup show 并向人确认")
+            if has_goal:
+                for name in ("title", "body"):
+                    self._ticket_value(name, goal[name])
+                    need(goal[name] in reply, f"goal.{name} must be quoted verbatim from human_reply")
+                markers = self._run_markers(run)
+                if any(_has_marker(x, markers) for x in goal.values()):
+                    raise WBError(400, "wrapup_holdout: the goal contains holdout content")
+                if self._has_token(goal.values()):
+                    raise WBError(400, "export_unsafe: the goal contains a token")
+            status = WRAPUP_DECISIONS[decision]
+            tid = uuid.uuid4().hex[:12] if has_goal else None
+            result = {"ok": True, "status": status, "goal_ticket": tid}
+            if decision == "approve":
+                out = os.path.join(os.path.dirname(self.path), "next-task")
+                result["export_command"] = self._wrap_command(run, "export", "--out", out)
+            record = {**hashes, "decision": decision, "human_reply": reply, "reason": reason, "goal_ticket": tid,
+                      "relayed_by": "V", "human_verified": False, "label": RELAY_LABEL}
+            if decision == "revise":
+                record["revision_reason"] = reason
+            if tid:
+                record["goal_source"] = f"I:{run}/{tid}"
+
+            def write():
+                if tid:
+                    self._ticket_event(run, tid, "create", "human",
+                                       {**goal, "source": "human", "owner": "E", "severity": "high",
+                                        "visibility": "shared", "attempt": None})
+                    self._ticket_event(run, tid, "update", "V", {"note": RELAY_LABEL})
+                self._wrap_event(run, decision, status, record)
+                self._wrap_turn(run, "wrapup_approval", "wrapup" if decision == "revise" else None)
+            return self._wrap_commit(run, key, fingerprint, result, write)
 
     # --- observer dashboard (read-only) ------------------------------------------------------------------
     def _touch(self, run, role, kind, seq):
@@ -2355,9 +2691,14 @@ class Ledger:
                                "current": state == current, "visits": len(entries),
                                "first_at": ts[entries[0]]["at"] if entries else None,
                                "last_at": ts[entries[-1]]["at"] if entries else None, "total_s": total})
-            return {"now": now, "run": self._task_summary(row, ts, now), "states": states, "edges": edges,
-                    "transitions": [{k: v for k, v in t.items() if k != "payload"} for t in ts],
-                    "nodes": self._nodes(row, ts, now), "ring": self._ring(row, ts)}
+            out = {"now": now, "run": self._task_summary(row, ts, now), "states": states, "edges": edges,
+                   "transitions": [{k: v for k, v in t.items() if k != "payload"} for t in ts],
+                   "nodes": self._nodes(row, ts, now), "ring": self._ring(row, ts)}
+            wrap = self._wrap(run_id)
+            if wrap:
+                drafted = wrap["status"] not in ("record", "draft")
+                out["wrapup"] = {"status": wrap["status"], "draft_sha256": wrap["draft_sha256"] if drafted else None}
+            return out
 
     def dashboard_audit(self, token, run_id, reveal):
         """GET /ui/runs/<id>/audit?reveal=1: the frozen policy, its evaluation and the decision history. Read-only.
@@ -2461,6 +2802,10 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/records/experiments"): lambda: L.experiment_records(t),
             ("GET", "/records/experience"): lambda: L.experience_record(t),
             ("POST", "/retrospective"): lambda: L.retrospective(t, d),
+            ("GET", "/wrapup"): lambda: L.wrapup(t),
+            ("POST", "/wrapup/record"): lambda: L.wrapup_record(t, d),
+            ("POST", "/wrapup/propose"): lambda: L.wrapup_propose(t, d),
+            ("POST", "/wrapup/decide"): lambda: L.wrapup_decide(t, d),
             ("GET", "/tickets"): lambda: L.tickets(t, self.status_filter(query)),
             ("POST", "/tickets"): lambda: L.create_ticket(t, *self.ticket_request(d)),
             ("GET", "/ui/runs"): lambda: self.ui_runs(L, t),

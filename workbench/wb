@@ -19,6 +19,12 @@ Commands (all print JSON on stdout; errors go to stderr with exit 1):
         supplement   with "mode" rerun (at most 3 per candidate) or note (reason = what was checked by hand)
       supplement_evidence: runner only; same payload as evidence_ready.
   wb contract                                  current step contract (markdown + sha256) from `wb next`; {"contract": null} if none
+Post-adoption wrap-up (flywheel-v3, V only; the steps are in the V5 contract):
+  wb wrapup show                               status and what the current step needs
+  wb wrapup record --json '{"close":[{"id":ID,"note":T}],"new":[TICKET],"lessons":[L]}' --key item-<id>-record
+  wb wrapup propose --json '{"items":[SOURCE],"exclude":[],"proposal":{...}}' --key item-<id>
+  wb wrapup decide --json '{"decision":D,"human_reply":T,"reason":T,"draft_sha256":H,"bundle_sha256":H}' --key item-<id>
+      D: approve, reject, revise (revise may add "goal": {"title":T,"body":T}); only after the human answered in V's TUI.
 Shared area (docs/guides/shared-area.md):
   wb record task                               the run's task, state and event history (no payloads, no chat)
   wb record experiments                        one record per attempt: plan, change, evidence, verdict, decision
@@ -213,6 +219,13 @@ def main(argv=None):
     rt = sub.add_parser("retro")
     rt.add_argument("--json", dest="payload", required=True, help='{"lessons": [...]}')
     rt.add_argument("--key", required=True)
+    wu = sub.add_parser("wrapup", help="post-adoption wrap-up (V)").add_subparsers(dest="step", required=True)
+    wu.add_parser("show", help="status and what the current step needs")
+    for name, text in (("record", "close and open tickets, store the lessons"),
+                       ("propose", "submit the next-task proposal"), ("decide", "relay the human's decision")):
+        ws = wu.add_parser(name, help=text)
+        ws.add_argument("--json", dest="payload", required=True, help="request as a JSON object (without key)")
+        ws.add_argument("--key", required=True)
     co = sub.add_parser("checkout")
     co.add_argument("dir")
     sp = sub.add_parser("submit-patch")
@@ -296,6 +309,16 @@ def main(argv=None):
         if not isinstance(payload, dict):
             fail("--json must be a JSON object")
         emit(request("POST", "/retrospective", {**payload, "key": args.key}))
+    elif args.cmd == "wrapup" and args.step == "show":
+        emit(request("GET", "/wrapup"))
+    elif args.cmd == "wrapup":
+        try:
+            payload = json.loads(args.payload)
+        except ValueError as e:
+            fail(f"--json is not valid JSON: {e}")
+        if not isinstance(payload, dict):
+            fail("--json must be a JSON object")
+        emit(request("POST", f"/wrapup/{args.step}", {**payload, "key": args.key}))
     elif args.cmd == "submit":
         try:
             payload = json.loads(args.payload)

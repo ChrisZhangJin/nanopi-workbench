@@ -20,8 +20,9 @@ import json, os, shutil, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 WB = os.path.join(HERE, "wb")
 MAX_ROUNDS = 10
-# human_gate runs: V's decision or deferred item, and E's retry after a human rejection (there is no scripted answer to it)
-HUMAN_ITEMS = ("awaiting_decision", "decision_deferred", "decision_rejected")
+# human_gate runs: V's decision or deferred item, and E's retry after a human rejection (there is no scripted answer to it);
+# v3 runs: V's wrap-up and approval items (they need judgement and the human)
+HUMAN_ITEMS = ("awaiting_decision", "decision_deferred", "decision_rejected", "wrapup", "wrapup_approval")
 # Deterministic fixed-data candidates: attempt 1 is wrong, attempt 2 is correct.
 SCRIPTED_CANDIDATES = [{"operation": "add", "a": 40, "b": 1}, {"operation": "add", "a": 40, "b": 2}]
 ACCEPTANCE = {"public": {"operation": "add", "inputs": [40, 2]}, "private": {"expected": 42}}

@@ -190,13 +190,13 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 
 ## Workflow runs
 
-`"workflow"` on a `code` run is opt-in: `flywheel-v1` (the version used by the demos) or `flywheel-v2` (same nodes and edges, one validated template per step under `workflow/contracts/v2/`). `wb next` returns the template of your current step as `contract`; in a v2 run with `human_gate`, V in `awaiting_decision` also gets H's (human review) template. Without `workflow` the run is a plain run.
+`"workflow"` on a `code` run is opt-in: `flywheel-v1` (the version used by the demos), `flywheel-v2` (same nodes and edges, one validated template per step under `workflow/contracts/v2/`) or `flywheel-v3` (v2 plus the post-adoption wrap-up below). `wb next` returns the template of your current step as `contract`; in a v2 or v3 run with `human_gate`, V in `awaiting_decision` also gets H's (human review) template. Without `workflow` the run is a plain run.
 
 `wb-start.sh` (and `resident_setup.py --workflow auto`) picks the workflow in this order: `WB_WORKFLOW`, then `"workflow"` in the fixture's `fixture.json`, then `flywheel-v1`. A name not registered in `workbench.WORKFLOWS` is refused before anything starts. `fixtures/nanopi-workbench` selects `flywheel-v2`.
 
 ## Conditional adoption, human actions and audit
 
-**Policy (opt-in, frozen at creation).** Only the admin token can set it: `POST /runs` with `"adopt_policy"` (`resident_setup.py --adopt-policy FILE`), for `kind: code`, `workflow: flywheel-v2`, `human_gate: v_relay` runs:
+**Policy (opt-in, frozen at creation).** Only the admin token can set it: `POST /runs` with `"adopt_policy"` (`resident_setup.py --adopt-policy FILE`), for `kind: code`, `workflow: flywheel-v2` or `flywheel-v3`, `human_gate: v_relay` runs:
 
 ```json
 {"mode": "conditional", "allow": ["workbench/README.md", "workbench/docs/"],
@@ -228,7 +228,7 @@ Each run has its own ledger, so lessons and open issues are carried over by hand
 
    The mode-600 bundle holds only lessons (this run's and the ones it imported) and open `shared` tickets; `v_only` tickets, ticket notes, task text, plans, patches, test output, verdict reasons, human replies, policies and tokens are never exported. Holdout copies (in lessons and non-E tickets) or a token fail the whole export (`export_unsafe`). Limits: 20 lessons, 20 issues, 32768 bytes; choose with `--exclude`, nothing is truncated.
 3. **Review.** Read `bundle.json`; delete or edit entries as you like, then take the hash of the file you approve: `sha256sum bundle.json`.
-4. **Import** into a new `flywheel-v2` code run. Giving the hash is the confirmation:
+4. **Import** into a new `flywheel-v2` or `flywheel-v3` code run. Giving the hash is the confirmation:
 
    ```sh
    resident_setup.py ... --workflow flywheel-v2 --import-experience bundle.json --import-sha256 <hex>
@@ -258,6 +258,21 @@ python3 -B workbench/nexttask.py export --bundle bundle.json --bundle-sha256 <he
 
 Outputs are new mode-600 files; an existing path is refused. A failure exits 1, leaves no output, and stderr starts with an error code.
 
+## Post-adoption wrap-up (`flywheel-v3`)
+
+When a `flywheel-v3` run reaches `adopted` (by the human or by policy), V gets a work item and, without being asked, closes and opens tickets, records the lessons (`wb wrapup record`) and submits the next-task proposal (`wb wrapup propose`). The server renders the draft and builds the bundle. The human reads the draft and answers in V's TUI with approve, reject or revise (which may state a new goal); V relays the answer (`wb wrapup decide`, recorded as unverified). Approval is only a ledger record: nothing is written to `TASK.md`, merged or started. The states are `record` → `draft` → `awaiting_approval` → `approved` or `rejected` (`revise` returns to `draft`).
+
+The human reads and exports on the host (V hands over these commands with absolute paths and never runs them; the ledger is opened read-only):
+
+```sh
+python3 -B workbench/wrapup.py show --ledger <root>/ledger.sqlite --run <run_id>              # status, hashes, draft, bundle
+python3 -B workbench/wrapup.py export --ledger <root>/ledger.sqlite --run <run_id> --out DIR  # approved only
+```
+
+`export` creates the new directory `DIR` (mode 700) with `TASK.next.md` and `bundle.json` (mode 600), the approved bytes; `bundle.json` can be imported into the next run as above. A failure exits 1 and stderr starts with an error code.
+
+While a wrap-up is unfinished, `resident_setup.py --stop ROOT` and `./wb-start.sh stop <task>` refuse with `wrapup_pending: <status>` and signal nothing. Add `--force` to stop anyway.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -265,6 +280,7 @@ Outputs are new mode-600 files; an existing path is refused. A failure exits 1, 
 - `wb`: stdlib CLI client (`WB_URL`, `WB_TOKEN` from env; prints JSON; never prints the token).
 - `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
 - `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
+- `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger).
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
@@ -293,6 +309,7 @@ Outputs are new mode-600 files; an existing path is refused. A failure exits 1, 
 <root>/V/run.sh                  # terminal 2
 cat <root>/observer.token        # dashboard token (never printed by the script)
 ./wb-start.sh stop durafmt       # stops the runner and server of that run; data kept
+                                 # (add --force to stop a run whose wrap-up is unfinished)
 ```
 
 Env: `WB_HOST` (default 127.0.0.1; for LAN access set it to this machine's LAN address), `WB_RUNS_DIR` (default `workbench-runs` next to the repository), `WB_MODEL_E`, `WB_MODEL_V`. A run root that already has a `pids` file is refused; a stopped old root gets a new timestamped directory. `WB_EXPERIENCE` and `WB_EXPERIENCE_SHA256` are forwarded for an experience import (see above). Thin wrapper over `resident_setup.py`.

@@ -1,0 +1,33 @@
+{
+  "id": "flywheel-v3",
+  "version": 3,
+  "nodes": [
+    {"id": "E1", "ring": "E", "title": "E① 取问题与经验", "role": "E", "completes_on": null, "contract": "contracts/v2/E1.md", "implemented": true},
+    {"id": "E2", "ring": "E", "title": "E② 提出可测方案", "role": "E", "completes_on": "plan_ready", "contract": "contracts/v2/E2.md", "implemented": true},
+    {"id": "E3", "ring": "E", "title": "E③ 按冻结验收实现候选", "role": "E", "completes_on": "candidate_ready", "contract": "contracts/v2/E3.md", "implemented": true},
+    {"id": "E4", "ring": "E", "title": "E④ 读结果与证据", "role": "E", "completes_on": null, "contract": "contracts/v2/E4.md", "implemented": true},
+    {"id": "E5", "ring": "E", "title": "E⑤ 诊断调整/准备人审", "role": "E", "completes_on": null, "contract": "contracts/v2/E5.md", "implemented": true},
+    {"id": "V1", "ring": "V", "title": "V① 收任务澄清需求", "role": "V", "completes_on": null, "contract": "contracts/v2/V1.md", "implemented": true},
+    {"id": "V2", "ring": "V", "title": "V② 定义并冻结验收", "role": "V", "completes_on": "acceptance_frozen", "contract": "contracts/v2/V2.md", "implemented": true},
+    {"id": "V3", "ring": "V", "title": "V③ Runner 运行测试", "role": "runner", "completes_on": "evidence_ready", "contract": "contracts/v2/V3.md", "implemented": true},
+    {"id": "V4", "ring": "V", "title": "V④ 判定并归档", "role": "V", "completes_on": "verdict_fail|awaiting_decision", "contract": "contracts/v2/V4.md", "implemented": true},
+    {"id": "V5", "ring": "V", "title": "V⑤ 提炼下轮验证改进", "role": "V", "completes_on": null, "contract": "contracts/v3/V5.md", "implemented": true},
+    {"id": "X", "ring": "X", "title": "共享交换", "role": null, "completes_on": null, "contract": null, "implemented": true},
+    {"id": "H", "ring": "H", "title": "人工审核", "role": "human", "completes_on": null, "contract": "contracts/v2/H.md", "implemented": true}
+  ],
+  "edges": [
+    {"from": "V1", "to": "V2", "label": "任务澄清"},
+    {"from": "V2", "to": "E2", "label": "acceptance_frozen"},
+    {"from": "E1", "to": "E2", "label": "经验输入"},
+    {"from": "E2", "to": "E3", "label": "plan_ready"},
+    {"from": "E3", "to": "V3", "label": "candidate_ready"},
+    {"from": "V3", "to": "V4", "label": "evidence_ready"},
+    {"from": "V4", "to": "E4", "label": "verdict_fail"},
+    {"from": "E4", "to": "E5", "label": "读取证据"},
+    {"from": "E5", "to": "E2", "label": "下一轮方案"},
+    {"from": "V4", "to": "H", "label": "awaiting_decision"},
+    {"from": "V4", "to": "V5", "label": "归档后"},
+    {"from": "V5", "to": "X", "label": "改进共享"},
+    {"from": "X", "to": "V1", "label": "下一轮输入"}
+  ]
+}

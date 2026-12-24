@@ -82,8 +82,8 @@ def read_source(spec):
             db.close()
 
 
-def build(sources, exclude=()):
-    """The bundle of the read sources, merged in order, after exclusions, safety checks and caps."""
+def merge(sources):
+    """({run_id: source}, lessons, {(source_run, id): issue}) of the read sources; shared issues nobody closed."""
     runs, lessons, issues, closed = {}, {}, {}, set()
     for s in sources:
         run_id = s["source"]["run_id"]
@@ -98,9 +98,15 @@ def build(sources, exclude=()):
             elif t["visibility"] == "shared":
                 issues[key] = {"id": key[1], "source_run": key[0], "author": t["author"],
                                **{k: t[k] for k in ISSUE_FIELDS}}
+    return runs, list(lessons.values()), {key: x for key, x in issues.items() if key not in closed}
+
+
+def build(sources, exclude=()):
+    """The bundle of the read sources, merged in order, after exclusions, safety checks and caps."""
+    runs, lessons, issues = merge(sources)
     exclude = set(exclude)
-    kept_lessons = [x for x in lessons.values() if x["id"] not in exclude]
-    kept_issues = [x for key, x in issues.items() if key not in closed and x["id"] not in exclude]
+    kept_lessons = [x for x in lessons if x["id"] not in exclude]
+    kept_issues = [x for x in issues.values() if x["id"] not in exclude]
 
     # (entry id, its texts, whether the holdout check applies: never to what E wrote)
     entries = ([(x["id"], (x["text"],), True) for x in kept_lessons] +

@@ -10,9 +10,9 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
     criteria and a public verdict summary); the workflow name is printed in the summary
   - --workflow auto: $WB_WORKFLOW, else "workflow" in the fixture's fixture.json, else flywheel-v1 (what wb-start.sh uses)
   - --adopt-policy FILE: JSON conditional adoption policy, frozen into the run at creation (needs
-    --workflow flywheel-v2; see README). Without it every decision is the human's
+    --workflow flywheel-v2 or v3; see README). Without it every decision is the human's
   - --import-experience FILE --import-sha256 H: carry a `handoff.py export` bundle into the new run. Giving the
-    SHA-256 of the file you have read is the confirmation; both are needed, --workflow flywheel-v2 too, and every
+    SHA-256 of the file you have read is the confirmation; both are needed, --workflow flywheel-v2 or v3 too, and every
     check happens before any file is written or process started. Default: nothing is imported
   - --host HOST: bind address of the started server AND the host used in WB_URL, the runner and the dashboard URL
     (default $WB_HOST, else 127.0.0.1). For LAN access pass the machine's concrete LAN IPv4 or hostname (plain, no scheme/port).
@@ -25,7 +25,9 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
   - ROOT/pids (JSON) records the server URL and the started processes for --stop
   - prints the two TUI launch commands, the trust step, the dashboard URL and the observer token location.
   Token values are never printed.
-Stop:   python3 -B resident_setup.py --stop ROOT
+Stop:   python3 -B resident_setup.py --stop ROOT [--force]
+        Refused (wrapup_pending, nothing signalled) while the run's post-adoption wrap-up is unfinished; --force stops
+        anyway with a warning.
         Run it where setup was run. If the processes cannot be verified as stopped, ROOT/pids is kept and the
         exit status is non-zero.
 Internal: --runner-loop ROOT (background runner loop, started by setup).
@@ -34,10 +36,10 @@ Watch contract (nanopi 0.19.3): name [a-z0-9_-]{1,32} not "all"; interval 5s..1h
 notify is required and may only use {count}, {new}, {name}; the command runs with `sh -c` in the session cwd.
 Watches in a project's .nanopi/config.toml run only when the project is trusted (`-a` per run, or a saved decision).
 """
-import argparse, hashlib, ipaddress, json, os, re, secrets, shlex, signal, socket, subprocess, sys, time
+import argparse, hashlib, ipaddress, json, os, re, secrets, shlex, signal, socket, sqlite3, subprocess, sys, time
 import urllib.parse
 import codetask
-from workbench import WORKFLOWS, call, experience_problem
+from workbench import EXPERIENCE_WORKFLOWS, WORKFLOWS, WRAPUP_OPEN, call, experience_problem
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WB = os.path.join(HERE, "wb")
@@ -231,14 +233,14 @@ def setup(args):
                 policy = json.load(f)
         except (OSError, ValueError) as e:
             sys.exit(f"--adopt-policy: {e}")
-        if policy is None or args.workflow != "flywheel-v2":
-            sys.exit("--adopt-policy needs a policy object and --workflow flywheel-v2")
+        if policy is None or args.workflow not in EXPERIENCE_WORKFLOWS:
+            sys.exit("--adopt-policy needs a policy object and --workflow flywheel-v2 or flywheel-v3")
     experience = None
     if args.import_experience is not None or args.import_sha256 is not None:  # checked before anything starts
         if args.import_experience is None or args.import_sha256 is None:
             sys.exit("--import-experience and --import-sha256 must be given together")
-        if args.workflow != "flywheel-v2":
-            sys.exit("experience_unsupported_run: --import-experience needs --workflow flywheel-v2")
+        if args.workflow not in EXPERIENCE_WORKFLOWS:
+            sys.exit("experience_unsupported_run: --import-experience needs --workflow flywheel-v2 or flywheel-v3")
         try:
             experience = load_experience(args.import_experience, args.import_sha256)
         except (ValueError, RecursionError) as e:
@@ -329,13 +331,39 @@ def setup(args):
     return 0
 
 
-def stop(root):
+def pending_wrapup(root, run_id):
+    """The status of the run's unfinished wrap-up in ROOT/ledger.sqlite, else None (no ledger, table or record).
+    Read-only. A ledger that exists but cannot be read raises sqlite3.Error."""
+    path = os.path.join(root, "ledger.sqlite")
+    if not os.path.isfile(path):
+        return None
+    db = sqlite3.connect("file:" + urllib.parse.quote(path) + "?mode=ro", uri=True)
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wrapup_events'").fetchone():
+            return None
+        r = db.execute("SELECT status FROM wrapup_events WHERE run_id=? ORDER BY seq DESC LIMIT 1",
+                       (run_id,)).fetchone()
+        return r[0] if r and r[0] in WRAPUP_OPEN else None
+    finally:
+        db.close()
+
+
+def stop(root, force=False):
     root = os.path.abspath(root)
     path = os.path.join(root, "pids")
     if not os.path.exists(path):
         sys.exit(f"no pids file in {root}: nothing to stop")
     with open(path) as f:
         pids = json.load(f)
+    try:  # before any signal
+        status = pending_wrapup(root, pids.get("run"))
+        problem = status and f"wrapup_pending: {status}（运行 {pids.get('run')} 的收尾未结束）"
+    except sqlite3.Error as e:
+        problem = f"无法读取账本，不能确认收尾是否结束（{e}）"
+    if problem:
+        if not force:
+            sys.exit(f"{problem}；未发送任何信号，保留 pids 文件。确要停止请加 --force。")
+        print(f"警告: {problem}；因 --force 仍然停止。")
     targets = [("runner", pids.get("runner"), "--runner-loop"), ("server", pids.get("server"), SERVER)]
     state = {}  # name -> "stopped" | "foreign" (alive, not ours) | "missing" (not visible here)
     for name, pid, marker in targets:
@@ -403,22 +431,23 @@ def main(argv=None):
     ap.add_argument("--workflow", default=None, help="opt-in workflow for the code run: a registered name (e.g. flywheel-v1), or auto "
                          "($WB_WORKFLOW, else the fixture's \"workflow\", else flywheel-v1); default: plain run")
     ap.add_argument("--adopt-policy", default=None, metavar="FILE",
-                    help="JSON conditional adoption policy for the run (needs --workflow flywheel-v2)")
+                    help="JSON conditional adoption policy for the run (needs --workflow flywheel-v2 or v3)")
     ap.add_argument("--import-experience", default=None, metavar="FILE",
-                    help="reviewed `handoff.py export` bundle for the new run (needs --workflow flywheel-v2)")
+                    help="reviewed `handoff.py export` bundle for the new run (needs --workflow flywheel-v2 or v3)")
     ap.add_argument("--import-sha256", default=None, metavar="HEX",
                     help="SHA-256 of that file: the confirmation that you have read it")
     ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
     ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
     ap.add_argument("--nanopi-bin", default="nanopi")
     ap.add_argument("--stop", metavar="ROOT", help="stop the processes of a setup")
+    ap.add_argument("--force", action="store_true", help="with --stop: stop even while a wrap-up is unfinished")
     ap.add_argument("--runner-loop", metavar="ROOT", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.runner_loop:
         runner_loop(args.runner_loop)
         return 0
     if args.stop:
-        return stop(args.stop)
+        return stop(args.stop, args.force)
     if not args.root:
         ap.error("--root DIR is required")
     return setup(args)
