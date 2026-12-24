@@ -180,6 +180,179 @@ class RenameHeaderTests(unittest.TestCase):
         self.assertIs(unsafe, True)
 
 
+TS = "2026-01-01 00:00:00.000000000 +0000"
+
+
+def second_section(path, old_suffix="", new_suffix=""):
+    """A ---/+++ section without its own `diff --git` line; the suffixes follow the file names."""
+    return f"--- a/{path}{old_suffix}\n+++ b/{path}{new_suffix}\n@@ -1 +1 @@\n-a\n+b\n"
+
+
+class PatchFileNameTests(unittest.TestCase):
+    """File names with a CR (any header) or a space (---/+++) are refused, as git would use another path than the
+    one checked; git's usual patches behave as before (round 8, cases A1-A16)."""
+
+    ALLOWED = ["workbench/"]
+    FILES = {"workbench/a": "a\n", "workbench/c": "a\n", "workbench/x_test.py": "a\n"}
+    P0 = "diff --git a/workbench/a b/workbench/a\n" + second_section("workbench/a")
+    P1 = header_diff("rename from workbench/a", "rename to workbench/y_test.py\rz")
+    P2 = P0 + second_section("workbench/x_test.py", " " + TS, " " + TS)
+    P3 = "diff --git a/workbench/a b/workbench/a\n" + second_section("workbench/a", "\t" + TS, "\t" + TS)
+    P4 = header_diff("rename from workbench/x_test.py\rz", "rename to workbench/b")
+    P5 = header_diff("copy from workbench/x_test.py\rz", "copy to workbench/b")
+    P6 = header_diff("copy from workbench/a", "copy to workbench/y_test.py\rz")
+    P7 = P0 + "--- a/workbench/x_test.py\rz\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"
+    P8 = P0 + "--- /dev/null\n+++ b/workbench/y_test.py\rz\n@@ -0,0 +1 @@\n+n\n"
+
+    def assert_rejected(self, patch, message="unsupported file name"):
+        with self.assertRaisesRegex(PatchError, message):
+            codetask.validate_patch(patch, self.ALLOWED)
+
+    def apply(self, files, patch):
+        """Apply patch to files in a fresh git directory; return {path: bytes} before and after."""
+        def snapshot(root):
+            found = {}
+            for dirpath, dirnames, names in os.walk(root):
+                if ".git" in dirnames:
+                    dirnames.remove(".git")
+                for name in names:
+                    full = os.path.join(dirpath, name)
+                    with open(full, "rb") as f:
+                        found[os.path.relpath(full, root)] = f.read()
+            return found
+        with tempfile.TemporaryDirectory() as d:
+            codetask.materialize(files, d)
+            codetask.git(d, "init", "-q")
+            before = snapshot(d)
+            codetask.apply_patch(d, patch)
+            return before, snapshot(d)
+
+    def test_a1_cr_in_rename_target(self):
+        self.assert_rejected(self.P1)
+
+    def test_a2_cr_in_rename_target_wherever_it_points(self):
+        for name in ("workbench/y_test.py\r\r", "workbench/b\rz", "docs/y\rz"):
+            with self.subTest(name):
+                self.assert_rejected(header_diff("rename from workbench/a", "rename to " + name))
+
+    def test_a3_cr_in_rename_source(self):
+        self.assert_rejected(self.P4)
+
+    def test_a4_cr_in_copy_source(self):
+        self.assert_rejected(self.P5)
+
+    def test_a5_cr_in_copy_target(self):
+        self.assert_rejected(self.P6)
+
+    def test_a6_cr_in_old_file_name(self):
+        self.assert_rejected(self.P7)
+
+    def test_a7_cr_in_new_file_name(self):
+        self.assert_rejected(self.P8)
+
+    def test_a8_cr_in_diff_git_line_keeps_its_message(self):
+        for header in ("diff --git a/workbench/a\rz b/workbench/a", "diff --git a/workbench/a b/workbench/a\rz",
+                       "diff --git a/workbench/a b/workbench/a\r\r"):
+            with self.subTest(header):
+                self.assert_rejected(header + "\n" + second_section("workbench/a"), "unsupported diff header")
+
+    def test_a9_space_and_timestamp_after_test_file_name(self):
+        self.assert_rejected(self.P2)
+
+    def test_a10_space_on_either_line_even_in_allowed_file(self):
+        for args in (("workbench/c", " " + TS, " " + TS), ("workbench/c", " " + TS, ""), ("workbench/c", "", " " + TS),
+                     ("workbench/x_test.py", " 2026-01-01", " 2026-01-01")):
+            with self.subTest(args):
+                self.assert_rejected(self.P0 + second_section(*args))
+
+    def test_a11_submission_is_400_and_takes_no_attempt(self):
+        rename = ("diff --git a/textstats/a b/textstats/b\nsimilarity index 100%\n"
+                  "rename from textstats/core.py\nrename to textstats/y_test.py\rz\n")
+        spaced = (new_file_diff("textstats/n.py")
+                  + f"--- /dev/null\n+++ b/textstats/y_test.py {TS}\n@@ -0,0 +1 @@\n+n\n")
+        for name, patch in (("rename", rename), ("spaced", spaced)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                ledger = Ledger(os.path.join(d, "c.sqlite"))
+                try:
+                    tok = ledger.create(None, 2, "code", "textstats")["tokens"]
+                    ledger.transition(tok["V"], "acceptance_frozen", codetask.fixture_acceptance("textstats"), "f")
+                    payload = candidate(patch, 1, ledger.repo(tok["E"])["sha256"])
+                    with self.assertRaisesRegex(WBError, "unsupported file name") as cm:
+                        ledger.transition(tok["E"], "candidate_ready", payload, "c1")
+                    self.assertEqual(cm.exception.code, 400)
+                    self.assertEqual(ledger.task(tok["E"])["run"]["candidates"], 0)
+                    self.assertNotIn("candidate_ready", [e["kind"] for e in ledger.timeline(tok["E"])["events"]])
+                finally:
+                    ledger.close()
+
+    def test_a12_runner_rejects_before_sandbox(self):
+        repo = {"files": self.FILES, "allowed_paths": self.ALLOWED, "sha256": codetask.files_sha256(self.FILES)}
+        run = {"acceptance": {"public": {}, "private": {}}}
+        for name, patch in (("P1", self.P1), ("P2", self.P2)):
+            with self.subTest(name):
+                ev = runner_code.evaluate(run, repo, candidate(patch, 1, repo["sha256"]), available=False)
+                self.assertEqual(ev["status"], "patch_rejected")
+                self.assertIn("unsupported file name", ev["reason"])
+
+    def test_a13_timestamp_after_tab_is_accepted_and_applies(self):
+        self.assertEqual(codetask.validate_patch(self.P3, self.ALLOWED), ["workbench/a"])
+        _, after = self.apply(self.FILES, self.P3)
+        self.assertEqual(after["workbench/a"], b"b\n")
+
+    def test_a14_crlf_patches_are_accepted_and_apply(self):
+        modify = self.P0.replace("\n", "\r\n")
+        self.assertEqual(codetask.validate_patch(modify, self.ALLOWED), ["workbench/a"])
+        _, after = self.apply({"workbench/a": "a\r\n"}, modify)
+        self.assertEqual(after["workbench/a"], b"b\r\n")
+        rename = header_diff("rename from workbench/a", "rename to workbench/b").replace("\n", "\r\n")
+        self.assertEqual(codetask.validate_patch(rename, self.ALLOWED), ["workbench/a", "workbench/b"])
+        _, after = self.apply(self.FILES, rename)
+        self.assertNotIn("workbench/a", after)
+        self.assertIn("workbench/b", after)
+
+    def test_a15_quoted_names_stay_rejected(self):
+        self.assert_rejected('diff --git "a/workbench/\\303\\251" "b/workbench/\\303\\251"\nnew file mode 100644\n',
+                             "unsupported diff header")
+        self.assert_rejected(self.P0 + '--- "a/workbench/x_test.py"\n+++ "b/workbench/x_test.py"\n'
+                             "@@ -1 +1 @@\n-a\n+b\n", "unexpected file name")
+        self.assert_rejected(header_diff("rename from workbench/a", 'rename to "workbench/y_test.py"'), "")
+
+    def git_patch(self, change):
+        """What git itself writes for change(root) on a commit of FILES."""
+        with tempfile.TemporaryDirectory() as d:
+            codetask.materialize(self.FILES, d)
+            codetask.git(d, "init", "-q")
+            codetask.git(d, "add", "-A")
+            codetask.git(d, "commit", "-q", "-m", "base")
+            change(os.path.join(d, "workbench"))
+            codetask.git(d, "add", "-A")
+            return codetask.git(d, "diff", "--cached", "-M", "HEAD").stdout
+
+    def test_a16_paths_git_changes_are_among_the_returned_paths(self):
+        def write(name, text):
+            def change(root):
+                with open(os.path.join(root, name), "w") as f:
+                    f.write(text)
+            return change
+        accepted = {
+            "modify": (self.git_patch(write("a", "b\n")), {"workbench/a"}),
+            "new file": (self.git_patch(write("new.py", "x = 1\n")), {"workbench/new.py"}),
+            "rename": (self.git_patch(lambda root: os.rename(os.path.join(root, "a"), os.path.join(root, "b"))),
+                       {"workbench/a", "workbench/b"}),
+            "P3": (self.P3, {"workbench/a"}),
+        }
+        for name, (patch, expected) in accepted.items():
+            with self.subTest(name):
+                paths = codetask.validate_patch(patch, self.ALLOWED)
+                before, after = self.apply(self.FILES, patch)
+                changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+                self.assertEqual(changed, expected)  # the patch really did something
+                self.assertLessEqual(changed, set(paths))
+        for name in ("P1", "P2", "P4", "P5", "P6", "P7", "P8"):
+            with self.subTest(name):
+                self.assert_rejected(getattr(self, name))
+
+
 class CodeLedgerTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
