@@ -389,9 +389,22 @@ def patch_paths(patch):
     return paths
 
 
+def _refuse_old_new_renames(patch):
+    """git apply accepts `rename old/new` as aliases of `rename from/to`, but patch_paths does not read their paths."""
+    in_header = False
+    for line in _patch_lines(patch):
+        if line.startswith("@@"):
+            in_header = False
+        elif line.startswith("diff --git "):
+            in_header = True
+        elif in_header and line.startswith(("rename old ", "rename new ")):
+            raise PatchError(f"unsupported rename header {line[:80]!r}")
+
+
 def validate_patch(patch, allowed_paths):
     """Static checks: size, binary, path safety, allowed dirs only, never tests. Returns sorted paths."""
     paths = patch_paths(patch)
+    _refuse_old_new_renames(patch)
     for p in paths:
         check_rel_path(p)
         if _is_test_path(p):
