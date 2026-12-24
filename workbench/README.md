@@ -237,12 +237,34 @@ Each run has its own ledger, so lessons and open issues are carried over by hand
 
    (`WB_WORKFLOW` is not needed when the fixture already selects `flywheel-v2`.) Issues become new open `shared` tickets with `origin`; E reads the lessons with `wb record experience` and must send `--experience-sha256` with each `submit-plan`.
 
+### Draft the next task from a bundle
+
+`nexttask.py` turns chosen bundle entries into a task draft in which the goal, every requirement and every acceptance case names its sources. It is offline: it reads only the files named on the command line, calls no model and opens no ledger.
+
+```sh
+# human: choose 1-10 entries of the reviewed bundle; L:<id> is a lesson, I:<source_run>/<id> an issue
+python3 -B workbench/nexttask.py select --bundle bundle.json --bundle-sha256 <hex> --item L:<id> [--item ...] --out selection.json
+# V, asked by the human in its TUI: write proposal.json, then check and render it
+python3 -B workbench/nexttask.py render --selection selection.json --proposal proposal.json --out draft.md
+# human: approve the reviewed draft by its hash
+python3 -B workbench/nexttask.py export --bundle bundle.json --bundle-sha256 <hex> --selection selection.json --proposal proposal.json --draft draft.md --approve-sha256 <hex> --out TASK.next.md
+```
+
+1. **Select**, then give V the path of `selection.json`. V writes the proposal, runs `render` and reports the draft's path, its hash and where the evidence is thin.
+2. **Review** `draft.md`. The tool checks structure and that cited sources exist, not whether the content is right. Confirm that each requirement follows from its sources, that the acceptance cases are concrete and can fail, that the goal is worth doing and small enough, that the reasons under 未采用的来源 hold, and that nothing restates private or holdout tests or loosens approval, isolation or permissions.
+3. **To change something**, edit the proposal and render to a new file; never edit the Markdown (`export` refuses it with `draft_mismatch`).
+4. **Export** with the hash of the draft you approve (`sha256sum draft.md`). It repeats every check and writes a byte-identical copy. The hash records which bytes were confirmed, not who confirmed them.
+5. Whether `TASK.next.md` becomes a `TASK.md` is up to you: the tool never writes `TASK.md` or below a `fixtures` directory, commits nothing and starts nothing.
+
+Outputs are new mode-600 files; an existing path is refused. A failure exits 1, leaves no output, and stderr starts with an error code.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
 - `dashboard.html`: self-contained dashboard page served at `GET /ui` (token pasted into the page).
 - `wb`: stdlib CLI client (`WB_URL`, `WB_TOKEN` from env; prints JSON; never prints the token).
 - `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
+- `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
