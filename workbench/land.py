@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Land an adopted patch as one local commit on the current branch, or revert that commit.
+"""Land an adopted patch as one local commit on the current branch, or revert that commit; copy HEAD's workbench/
+to a run directory, or undo that copy.
 
 Usage: python3 -B land.py apply --ledger LEDGER --run RUN_ID --repo DIR --candidate SHA --test-cmd CMD [--timeout S]
        python3 -B land.py rollback --repo DIR --run RUN_ID
+       python3 -B land.py sync --repo DIR --target DIR --runs DIR --backup DIR [--replace PATH]...
+       python3 -B land.py unsync --target DIR --runs DIR --backup DIR
 
 Run by the human on the host. The ledger is opened read-only (never through Ledger, which migrates tables).
 `apply` tests the patched tree in a temporary clone and commits only that tree; CMD runs adopted code on the host
 with no added isolation. Success prints one JSON line {commit, parent}. On a refusal stdout is empty, stderr starts
 with an error code and the exit status is 1. Nothing is pushed. SIGTERM, SIGINT or SIGHUP during `apply` kills the
 test process group, removes the temporary directory and exits 128+signum; a watcher process does that after SIGKILL.
+
+`sync` and `unsync` print one JSON line and refuse in the same way. They stop and start no process. A failed or
+signalled `sync` restores the target; after SIGKILL or power loss, `unsync` with the same backup does.
 """
-import argparse, contextlib, json, math, os, re, shlex, signal, sqlite3, stat, subprocess, sys, tempfile, threading
+import argparse, contextlib, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, signal, sqlite3, stat
+import subprocess, sys, tempfile, threading
 sys.dont_write_bytecode = True
 from urllib.parse import quote
 
@@ -18,6 +25,8 @@ import codetask
 
 GIT_TIMEOUT = 300
 TAIL = 4000
+BACKUP_FORMAT = "wb-sync-backup-1"
+MANIFEST = "manifest.json"
 IDENTITY = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
             for key, value in (("NAME", "workbench"), ("EMAIL", "workbench@localhost"))}
 # Cleans up after apply, on end-of-file of its stdin: also when apply was killed. argv: temp dir, name prefix.
@@ -432,6 +441,429 @@ def rollback(args):
     return commit(repo, head, tree, message, branch)
 
 
+class Reported(Exception):
+    """A failure that is already described on stderr."""
+
+
+def say(text):
+    """Print to stderr; a closed terminal (SIGHUP) must not stop a restore."""
+    with contextlib.suppress(OSError, ValueError):
+        print(text, file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def recorded():
+    """For sync/unsync: SIGTERM, SIGINT and SIGHUP are only recorded; yields check(), which raises Interrupted."""
+    got, old = [], {}
+
+    def check():
+        if got:
+            raise Interrupted(got[0])
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                if signal.getsignal(s) not in (signal.SIG_IGN, None):
+                    old[s] = signal.signal(s, lambda signum, frame: got.append(signum))
+        try:
+            yield check
+        except Refused:
+            check()  # e.g. git was killed by the same signal
+            raise
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
+@contextlib.contextmanager
+def locked(target):
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("target_busy", f"another sync or unsync holds the lock on {target}")
+        yield
+    finally:
+        os.close(fd)
+
+
+def roots(args):
+    """Real paths of --target and --runs."""
+    target, runs = os.path.realpath(args.target), os.path.realpath(args.runs)
+    if not os.path.isdir(target):
+        raise Refused("target_unsafe", f"the target {target} is not an existing directory")
+    if not os.path.isdir(runs):
+        raise Refused("source_not_found", f"no runs directory {runs}")
+    return target, runs
+
+
+def backup_path(path):
+    """--backup with its parent resolved; the last component is kept, so that a link there counts as existing."""
+    head, name = os.path.split(path.rstrip("/") or "/")
+    return os.path.join(os.path.realpath(head or "."), name)
+
+
+def check_idle(runs):
+    """Refuse when --runs or a direct subdirectory has a `pids` entry, or when that cannot be told."""
+    path = runs
+    try:
+        with os.scandir(runs) as entries:
+            found = [e.path for e in entries if e.is_dir()]
+        for path in [runs, *sorted(found)]:
+            try:
+                os.lstat(os.path.join(path, "pids"))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            raise Refused("run_active", f"a run is not stopped: {path}")
+    except OSError as e:
+        raise Refused("run_active", f"cannot check {path}: {e}")
+
+
+def safe_name(path):
+    return isinstance(path, str) and "\0" not in path and all(x not in ("", ".", "..") for x in path.split("/"))
+
+
+def slurp(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        return f.read()
+
+
+def current(target, path):
+    """(bytes, permission bits) of a target file, None if absent; anything else there is target_unsafe."""
+    if blocked(target, path):
+        raise Refused("target_unsafe", f"a parent of {path} is a symlink or not a directory")
+    full = os.path.join(target, path)
+    try:
+        st = os.lstat(full)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused("target_unsafe", f"{path} is not a regular file")
+    return slurp(full), stat.S_IMODE(st.st_mode)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create(path, data, mode):
+    """Write a new file with exactly these permission bits and make it durable; removed again on failure."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+def temp_path(target, path, token, index):
+    return os.path.join(target, os.path.dirname(path), f".wb-sync-{token}-{index}.tmp")
+
+
+def replace_file(target, path, temp, data, mode, expected):
+    """Atomically put (data, mode) at path, which must still be `expected` (see current())."""
+    create(temp, data, mode)
+    try:
+        if current(target, path) != expected:
+            raise Refused("local_changes", f"{path} changed meanwhile")
+        os.replace(temp, os.path.join(target, path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+
+
+def head_files(repo, commit):
+    """{path under workbench/: (executable, bytes)} of the commit, raw blobs."""
+    out = git(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", "workbench/", code="source_not_found")[1]
+    entries = []
+    for record in out.split(b"\0")[:-1]:
+        meta, name = record.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        path = os.fsdecode(name).removeprefix("workbench/")
+        if mode not in (b"100644", b"100755") or not safe_name(path):
+            raise Refused("target_unsafe", f"HEAD's workbench/{path} is not a plain file")
+        entries.append((path, mode == b"100755", oid))
+    if not entries:
+        raise Refused("source_not_found", "HEAD has no files under workbench/")
+    out = git(repo, "cat-file", "--batch", stdin=b"".join(e[2] + b"\n" for e in entries), code="sync_failed")[1]
+    files, at = {}, 0
+    for path, executable, oid in entries:
+        end = out.index(b"\n", at)
+        header = out[at:end].split()
+        if header[:2] != [oid, b"blob"]:
+            raise Refused("sync_failed", f"cannot read the blob of {path}")
+        at = end + 1 + int(header[2])
+        files[path] = (executable, out[end + 1:at])
+        at += 1
+    return files
+
+
+def history(repo, commit):
+    """{path under workbench/: ids of the file contents it had in the commit or any ancestor}"""
+    out = git(repo, "log", "--full-history", "-m", "--diff-merges=separate", "--root", "--raw", "-z", "--no-renames",
+              "--no-abbrev", "--no-show-signature", "--format=", commit, "--", "workbench/", code="sync_failed")[1]
+    found, fields = {}, iter(out.split(b"\0"))
+    for meta in fields:
+        meta = meta.lstrip(b"\n")
+        if not meta.startswith(b":"):
+            continue
+        old_mode, new_mode, old_id, new_id, _ = meta[1:].decode().split()
+        ids = found.setdefault(os.fsdecode(next(fields)).removeprefix("workbench/"), set())
+        ids.update(oid for mode, oid in ((old_mode, old_id), (new_mode, new_id))
+                   if mode not in ("000000", "160000"))  # absent, or a submodule commit
+    return found
+
+
+def plan(target, head, past, replace):
+    """(changes, stale): changes lists (path, original or None, new bytes, new mode) for every file to write."""
+    umask = os.umask(0)
+    os.umask(umask)
+    changes, local = [], []
+    for path, (executable, data) in sorted(head.items()):
+        old = current(target, path)
+        if old is None:
+            changes.append((path, None, data, (0o755 if executable else 0o644) & ~umask))
+            continue
+        if old[0] == data and bool(old[1] & stat.S_IXUSR) == executable:
+            continue
+        if old[0] != data and path not in replace:
+            ids = past.get(path, ())
+            algorithm = hashlib.sha1 if any(len(i) == 40 for i in ids) else hashlib.sha256
+            if algorithm(b"blob %d\0" % len(old[0]) + old[0]).hexdigest() not in ids:
+                local.append(path)
+        rw = old[1] & 0o666
+        changes.append((path, old, data, rw | ((rw & 0o444) >> 2 if executable else 0)))
+    if local:
+        raise Refused("local_changes", f"not a version from history (see --replace): {', '.join(local)}")
+    stale = []
+    for path in sorted(set(past) - set(head)):
+        if safe_name(path) and not blocked(target, path):
+            with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+                if not stat.S_ISDIR(os.lstat(os.path.join(target, path)).st_mode):
+                    stale.append(path)
+    return changes, stale
+
+
+def build_backup(backup, manifest, originals, check):
+    """Fill the new directory `backup`: the originals, then the manifest; all durable, its own entry included."""
+    directories = [backup]
+
+    def make(path):
+        os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)  # whatever the umask
+        directories.append(path)
+
+    os.chmod(backup, 0o700)
+    for path, data in originals.items():
+        check()
+        parts = ["files", *path.split("/")]
+        for i in range(1, len(parts)):
+            parent = os.path.join(backup, *parts[:i])
+            if parent not in directories:
+                make(parent)
+        create(os.path.join(backup, *parts), data, 0o600)
+    temp = os.path.join(backup, MANIFEST + ".tmp")
+    create(temp, json.dumps(manifest).encode(), 0o600)
+    os.rename(temp, os.path.join(backup, MANIFEST))
+    for directory in reversed(directories):
+        fsync_dir(directory)
+    fsync_dir(os.path.dirname(backup))
+    check()
+
+
+def restore_target(target, manifest, originals):
+    """Bring the target back to its state before the sync, judged by what the files hold now. Goes on after errors;
+    returns (restored, removed, notes on what could not be restored)."""
+    restored, removed, left = [], [], []
+    token = manifest["token"]
+    for index, entry in enumerate(manifest["files"]):
+        path = entry["path"]
+        try:
+            if blocked(target, path):
+                left.append(f"{path} (a parent is a symlink or not a directory)")
+                continue
+            temp = temp_path(target, path, token, index)
+            if os.path.lexists(temp):
+                os.unlink(temp)
+            now = current(target, path)
+            if "old_sha256" not in entry:
+                if now is None:
+                    continue
+                if sha256(now[0]) == entry["new_sha256"]:
+                    os.unlink(os.path.join(target, path))
+                    removed.append(path)
+                    continue
+            else:
+                old = (originals[path], entry["old_mode"])
+                if now == old:
+                    continue
+                if now is not None and sha256(now[0]) in (entry["old_sha256"], entry["new_sha256"]):
+                    replace_file(target, path, temp, *old, now)
+                    restored.append(path)
+                    continue
+            left.append(f"{path} (changed by someone else)")
+        except (OSError, Refused) as e:
+            left.append(f"{path} ({e})")
+    for directory in reversed(manifest["dirs"]):
+        try:
+            if not blocked(target, directory):
+                os.rmdir(os.path.join(target, directory))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            if e.errno != errno.ENOTEMPTY:
+                left.append(f"{directory} ({e})")
+    # all of them, not only those changed now: an earlier, killed run may not have got this far
+    for directory in sorted({os.path.dirname(p) for p in [e["path"] for e in manifest["files"]] + manifest["dirs"]}):
+        try:
+            full = os.path.join(target, directory)
+            if not (directory and blocked(target, directory + "/x")) and os.path.isdir(full):
+                fsync_dir(full)
+        except OSError as e:
+            left.append(f"{directory or '.'} ({e})")
+    return restored, removed, left
+
+
+def sync(args, check):
+    repo = top_level(args.repo)
+    target, runs = roots(args)
+    if os.path.commonpath([repo, target]) == repo:
+        raise Refused("target_unsafe", f"the target {target} is inside the repository")
+    with locked(target):
+        check_idle(runs)
+        commit = line(repo, "rev-parse", "--verify", "HEAD^{commit}", code="source_not_found")
+        check_clean(repo)
+        head = head_files(repo, commit)
+        check()
+        changes, stale = plan(target, head, history(repo, commit), set(args.replace))
+        check()
+        backup = backup_path(args.backup)
+        if os.path.lexists(backup):
+            raise Refused("backup_exists", f"{backup} exists")
+        if not os.path.isdir(os.path.dirname(backup)) or any(
+                os.path.commonpath([root, backup]) == root for root in (target, repo)):
+            raise Refused("backup_unsafe", f"{backup} is inside the target or the repository, or has no parent")
+        directories = set()
+        for path, *_ in changes:
+            parts = path.split("/")
+            directories.update(d for d in ("/".join(parts[:i]) for i in range(1, len(parts)))
+                               if not os.path.lexists(os.path.join(target, d)))
+        files, originals = [], {}
+        for path, old, data, mode in changes:
+            files.append({"path": path, "new_sha256": sha256(data), "new_mode": mode})
+            if old is None:
+                files[-1]["added"] = True
+            else:
+                files[-1].update(old_sha256=sha256(old[0]), old_mode=old[1])
+                originals[path] = old[0]
+        manifest = {"format": BACKUP_FORMAT, "commit": commit, "target": target, "token": os.urandom(8).hex(),
+                    "files": files, "dirs": sorted(directories)}
+        try:
+            os.mkdir(backup, 0o700)
+        except FileExistsError:
+            raise Refused("backup_exists", f"{backup} exists")
+        try:
+            build_backup(backup, manifest, originals, check)
+            check_idle(runs)
+        except BaseException:
+            shutil.rmtree(backup, ignore_errors=True)  # the target is untouched
+            raise
+        try:
+            for directory in manifest["dirs"]:
+                check()
+                if blocked(target, directory):
+                    raise Refused("target_unsafe", f"a parent of {directory} is a symlink or not a directory")
+                os.mkdir(os.path.join(target, directory))
+            for index, (path, old, data, mode) in enumerate(changes):
+                check()
+                replace_file(target, path, temp_path(target, path, manifest["token"], index), data, mode, old)
+            for directory in sorted({os.path.dirname(p) for p in [c[0] for c in changes] + manifest["dirs"]}):
+                fsync_dir(os.path.join(target, directory))
+            check()  # the last one: a later signal does not undo a finished sync
+        except BaseException as e:
+            signalled = isinstance(e, Interrupted)
+            if not signalled:  # main() names the signal
+                say(f"sync_failed: {e}")
+            left = restore_target(target, manifest, originals)[2]
+            if left:
+                undo = shlex.join(["python3", "-B", os.path.abspath(__file__), "unsync", "--target", target,
+                                   "--runs", runs, "--backup", backup])
+                say(f"RESTORE INCOMPLETE: {', '.join(left)}\nThe backup is kept; after fixing the cause run: {undo}")
+            else:
+                say(f"the target is restored; the backup is kept at {backup}")
+            if signalled or not isinstance(e, Exception):
+                raise
+            raise Reported
+    return {"commit": commit, "written": [c[0] for c in changes], "stale": stale, "backup": backup}
+
+
+def load_backup(backup, target):
+    """(manifest, {path: original bytes}) of a complete backup made for this target."""
+    try:
+        manifest = json.loads(slurp(os.path.join(backup, MANIFEST)))
+        if manifest["format"] != BACKUP_FORMAT or not re.fullmatch("[0-9a-f]+", manifest["token"]):
+            raise ValueError("not a sync backup manifest")
+        if manifest["target"] != target:
+            raise Refused("target_unsafe", f"the backup was made for the target {manifest['target']}")
+        files = manifest["files"]
+        if not all(safe_name(p) for p in [e["path"] for e in files] + manifest["dirs"]):
+            raise Refused("target_unsafe", "the manifest has a path that leaves the target")
+        originals = {}
+        for entry in files:
+            str(entry["new_sha256"])
+            if "old_sha256" in entry:
+                data = slurp(os.path.join(backup, "files", entry["path"]))
+                if sha256(data) != entry["old_sha256"] or not isinstance(entry["old_mode"], int):
+                    raise ValueError(f"the original of {entry['path']} is damaged")
+                originals[entry["path"]] = data
+            elif entry["added"] is not True:
+                raise ValueError("bad manifest entry")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Refused("backup_incomplete", f"{backup}: {e}")
+    return manifest, originals
+
+
+def unsync(args, check):
+    target, runs = roots(args)
+    backup = backup_path(args.backup)
+    with locked(target):
+        check_idle(runs)
+        manifest, originals = load_backup(backup, target)
+        local = []
+        for entry in manifest["files"]:  # everything is checked before the first write
+            now = current(target, entry["path"])
+            known = [entry["new_sha256"], entry.get("old_sha256")]
+            if (now is None and "old_sha256" in entry) or (now is not None and sha256(now[0]) not in known):
+                local.append(entry["path"])
+        for directory in manifest["dirs"]:
+            if blocked(target, directory + "/x") and os.path.lexists(os.path.join(target, directory)):
+                raise Refused("target_unsafe", f"{directory} or a parent is a symlink or not a directory")
+        if local:
+            raise Refused("local_changes", f"changed since the sync: {', '.join(local)}")
+        check_idle(runs)
+        check()  # the last one: from here on unsync finishes
+        restored, removed, left = restore_target(target, manifest, originals)
+        if left:  # not a Refused: a recorded signal must not replace this message
+            say(f"unsync_failed: could not restore: {', '.join(left)}")
+            raise Reported
+    return {"restored": restored, "removed": removed, "backup": backup}
+
+
 def seconds(text):
     value = float(text)
     if not (math.isfinite(value) and 0 < value <= 1e9):
@@ -449,15 +881,30 @@ def main(argv=None):
     p = sub.add_parser("rollback")
     p.add_argument("--repo", required=True)
     p.add_argument("--run", required=True)
+    p = sub.add_parser("sync")
+    for name in ("--repo", "--target", "--runs", "--backup"):
+        p.add_argument(name, required=True)
+    p.add_argument("--replace", action="append", default=[], metavar="PATH")
+    p = sub.add_parser("unsync")
+    for name in ("--target", "--runs", "--backup"):
+        p.add_argument(name, required=True)
     args = ap.parse_args(argv)
     result = None
     try:
-        with signals() if args.cmd == "apply" else contextlib.nullcontext() as quiet:
-            result = apply(args, quiet) if args.cmd == "apply" else rollback(args)
+        mirror = {"sync": sync, "unsync": unsync}.get(args.cmd)
+        with signals() if args.cmd == "apply" else recorded() if mirror else contextlib.nullcontext() as hook:
+            result = (apply(args, hook) if args.cmd == "apply" else mirror(args, hook) if mirror
+                      else rollback(args))
             print(json.dumps(result), flush=True)  # still inside: a signal after landing stays muted
     except Interrupted as e:
-        print(f"interrupted by {signal.Signals(e.args[0]).name}", file=sys.stderr)
+        text = f"interrupted by {signal.Signals(e.args[0]).name}"
+        if args.cmd == "apply":
+            print(text, file=sys.stderr)
+        else:
+            say(text)
         return 128 + e.args[0]
+    except Reported:
+        return 1
     except Refused as e:
         print(e, file=sys.stderr)
         if e.detail:
@@ -466,7 +913,8 @@ def main(argv=None):
     except OSError as e:
         if result is not None:
             raise  # printing the result failed: the commit exists, so this is not commit_failed
-        print(f"commit_failed: {e}", file=sys.stderr)
+        code = {"sync": "sync_failed", "unsync": "unsync_failed"}.get(args.cmd, "commit_failed")
+        print(f"{code}: {e}", file=sys.stderr)
         return 1
     return 0
 

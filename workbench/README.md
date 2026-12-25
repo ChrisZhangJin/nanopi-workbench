@@ -286,9 +286,30 @@ python3 -B workbench/land.py rollback --repo DIR --run <run_id>
 
 `rollback` requires HEAD to be that run's landing commit and the work tree to be clean, and adds a new commit with the parent's tree; history is not rewritten.
 
-Success prints one JSON line `{commit, parent}`. A refusal exits 1, prints nothing on stdout, and stderr starts with one of `source_not_found`, `not_adopted`, `candidate_mismatch`, `base_mismatch`, `repo_dirty`, `patch_rejected`, `paths_mismatch`, `tests_failed`, `commit_failed`, `not_landed`. A failed commit step restores the repository; if it cannot, the message says so. An added file is never written over an existing one. Repository commit hooks are not run, the commit identity is `workbench`, user and system git config are ignored, and nothing is pushed or synced.
+Success prints one JSON line `{commit, parent}`. A refusal exits 1, prints nothing on stdout, and stderr starts with one of `source_not_found`, `not_adopted`, `candidate_mismatch`, `base_mismatch`, `repo_dirty`, `patch_rejected`, `paths_mismatch`, `tests_failed`, `commit_failed`, `not_landed`. A failed commit step restores the repository; if it cannot, the message says so. An added file is never written over an existing one. Repository commit hooks are not run, the commit identity is `workbench`, user and system git config are ignored, and `apply` and `rollback` push and sync nothing.
 
 SIGTERM, SIGINT or SIGHUP sent to `apply` kills the whole test process group, removes the temporary `wb-land-*` directory, prints one line on stderr naming the signal and exits 128 + the signal number with nothing on stdout; the repository is left unchanged. A signal that was already ignored (as under `nohup`) stays ignored, and once the commit has landed `apply` still reports success. SIGKILL cannot be handled inside the process, so `apply` itself starts a small cleanup process outside the repository (you install and run nothing): if `apply` is killed, it kills the test process group and removes the directory within 60 s. No cleanup process remains after a normal end. Limits: a test process that starts its own session is not in the group and survives; if the cleanup process is killed too (for example with a whole container or cgroup), processes and the directory are left behind; SIGKILL during the short commit step can leave the repository in a state to check by hand.
+
+### Copying HEAD to a run directory (`sync` / `unsync`)
+
+Also human-run on the host. `sync` writes the files HEAD tracks under `workbench/` into the target directory (`workbench/land.py` goes to `TARGET/land.py`), with HEAD's bytes and executable bit; `unsync` undoes one `sync`. Neither command stops or starts any process: stop the runs before syncing, and start them by hand afterwards.
+
+```sh
+python3 -B workbench/land.py sync --repo DIR --target DIR --runs DIR --backup NEWDIR [--replace PATH]...
+python3 -B workbench/land.py unsync --target DIR --runs DIR --backup DIR
+```
+
+Success prints one JSON line: `{commit, written, stale, backup}` from `sync`, `{restored, removed, backup}` from `unsync`; paths are relative to the target, without `workbench/`. `sync` needs a clean work tree (a detached HEAD is fine). Both refuse while `--runs` or a direct subdirectory of it has a `pids` entry.
+
+- Local changes: a file that would be rewritten (or a path HEAD adds that already exists) whose content is in no version of that path in HEAD or its ancestors. `sync` lists them all and writes nothing. Agree to each with a repeated `--replace PATH`; there is no option to replace all. A mode difference alone is not a local change.
+- Files HEAD does not have are never changed or deleted. Those that history once tracked are listed in `stale` for you to handle; other untracked files are not mentioned.
+- Backup: `--backup` must not exist, and must be outside the target and the repository. It is a new mode 700 directory with the original bytes under `files/` and `manifest.json` (commit, target, modes, hashes, added files and directories), all fsynced before the target changes. It is never deleted by `unsync`; remove it yourself when you no longer need it.
+
+A refusal exits 1, prints nothing on stdout, and stderr starts with: `source_not_found` (no repository, runs directory or `workbench/` in HEAD), `repo_dirty`, `local_changes`, `target_unsafe` (a symlink or non-directory where a file or its parent should be, a target that is missing or inside the repository, or not the backup's target), `run_active`, `backup_exists`, `backup_unsafe` (backup inside the target or repository, or without a parent), `target_busy` (another `sync`/`unsync` is running on this target), `sync_failed`, `backup_incomplete`, `unsync_failed` (I/O error).
+
+A `sync` that fails while changing the target restores it and keeps the backup (a failure while the backup is being built removes it); if the restore is incomplete, stderr names the paths and the `unsync` command to run after fixing the cause. SIGTERM, SIGINT or SIGHUP during `sync` also restores the target (the backup is kept once complete, and removed if the signal came while it was being built) and exits 128 + the signal number with nothing on stdout; a signal after the last file is in place leaves the sync successful. `unsync` obeys a signal only before its first write, then finishes. An already ignored signal stays ignored.
+
+Recovery after SIGKILL or power loss: run `unsync` with the same `--target` and `--backup` (runs still stopped). It also removes leftover `.wb-sync-*.tmp` files and can be repeated. `backup_incomplete` (no backup, or a partial or damaged one) after an interrupted `sync` means the target was not changed; delete the partial backup and sync again. `unsync` writes nothing and reports `local_changes` if any file was edited since the `sync`.
 
 ## Files
 
@@ -298,7 +319,7 @@ SIGTERM, SIGINT or SIGHUP sent to `apply` kills the whole test process group, re
 - `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
 - `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
 - `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger); the server reuses its export on approval.
-- `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger).
+- `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger), and `sync` / `unsync` of HEAD's `workbench/` to a run directory, with backup.
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
