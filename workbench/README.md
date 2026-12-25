@@ -273,6 +273,21 @@ python3 -B workbench/wrapup.py export --ledger <root>/ledger.sqlite --run <run_i
 
 While a wrap-up is unfinished, `resident_setup.py --stop ROOT` and `./wb-start.sh stop <task>` refuse with `wrapup_pending: <status>` and signal nothing. Add `--force` to stop anyway.
 
+## Landing an adopted patch (`land.py`)
+
+Adoption is only a ledger record. On the host, the human can land the adopted patch as one local commit on the repository's current branch, and revert it:
+
+```sh
+python3 -B workbench/land.py apply --ledger <root>/ledger.sqlite --run <run_id> --repo DIR --candidate <sha256> --test-cmd 'CMD' [--timeout SECONDS]
+python3 -B workbench/land.py rollback --repo DIR --run <run_id>
+```
+
+`apply` reads the ledger read-only and requires the run to be `adopted`, and `--candidate` to equal both the adopted sha256 and the sha256 of the patch text. `DIR` must be the top level of a work tree, on a branch, with HEAD at the run's base commit and nothing uncommitted or untracked (ignored files are allowed; `assume-unchanged` and `skip-worktree` entries are not). The patch is applied in a temporary clone, where the files git changed must equal those `validate_patch` lists. `CMD` is split with `shlex` (no shell) and run at the clone's root without `WB_*` and `GIT_*` variables. It passes only with exit status 0 and a unittest summary (`Ran N tests`, N > 0) on stderr, within `--timeout` (default 1800 s). **`CMD` runs the adopted code on the host with no added isolation.** The repository is then checked again, and the tested tree is committed with `WB-Run:` and `WB-Candidate:` lines.
+
+`rollback` requires HEAD to be that run's landing commit and the work tree to be clean, and adds a new commit with the parent's tree; history is not rewritten.
+
+Success prints one JSON line `{commit, parent}`. A refusal exits 1, prints nothing on stdout, and stderr starts with one of `source_not_found`, `not_adopted`, `candidate_mismatch`, `base_mismatch`, `repo_dirty`, `patch_rejected`, `paths_mismatch`, `tests_failed`, `commit_failed`, `not_landed`. A failed commit step restores the repository; if it cannot, the message says so. An added file is never written over an existing one. Repository commit hooks are not run, the commit identity is `workbench`, user and system git config are ignored, and nothing is pushed or synced.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -281,6 +296,7 @@ While a wrap-up is unfinished, `resident_setup.py --stop ROOT` and `./wb-start.s
 - `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
 - `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
 - `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger).
+- `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger).
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
