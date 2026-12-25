@@ -13,13 +13,22 @@ RUNNER_VERSION = "runner_code/1"
 DISCOVER_CMD = ["python", "-m", "unittest", "discover", "-s", "/work/tests", "-t", "/work/tests", "-v"]
 IMAGE = os.environ.get("WB_RUNNER_IMAGE", "python:3.11-slim")
 TIMEOUT_S = 60
-# Total wall-clock for one freeze's discovery (both suites, cold docker included). Must stay below wb's POST
-# /transition timeout (wb.TRANSITION_TIMEOUT_S), so a freeze answers before the client gives up.
+# Total wall-clock for one freeze's discovery (all suites, cold docker included). Suites that succeed are kept, so
+# a retry after a timeout only collects the rest.
 DISCOVERY_BUDGET_S = 45
+# Total wall-clock for removing the container after one run_container timeout. DISCOVERY_BUDGET_S + this must stay
+# below wb's POST /transition timeout (wb.TRANSITION_TIMEOUT_S = 90), so a freeze answers before the client gives up.
+CLEANUP_BUDGET_S = 20
+CLEANUP_PAUSE_S = 0.2  # between two `docker rm -f` attempts
 TAIL_BYTES = 2000
 OUTPUT_CAP = 1024 * 1024  # bytes of container output kept for hashing
 LIMITS = {"cpus": "1", "memory": "256m", "pids": "64"}
-_DISCOVERY_CACHE = {}  # per-process: discover() results keyed by input sha256s
+# per-process, keyed by the inputs: one collected count per suite (docker), or the whole discover() record (static)
+_DISCOVERY_CACHE = {}
+
+
+class DiscoveryTimeout(codetask.PatchError):
+    """A collect container hit its host-side timeout."""
 
 
 def docker_bin():
@@ -100,21 +109,53 @@ def parse_unittest(output):
     return counts
 
 
+def _reap(proc, deadline):
+    """Read a child's output and reap it, waiting no later than deadline; a child not done by then is killed.
+    A grandchild may still hold a pipe open, so the pipes are closed rather than read to EOF. Returns (out, err)."""
+    try:
+        return proc.communicate(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as e:
+        proc.kill()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe:
+                pipe.close()
+        try:
+            proc.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass
+        return e.stdout, e.stderr
+
+
+def _remove_container(name, deadline):
+    """Repeat `docker rm -f` until it confirms the removal or the deadline passes. Exit code 0 proves nothing (it is
+    also the answer for a container that does not exist yet, and may still appear). Never raises for a docker
+    command that fails, hangs or cannot start."""
+    while time.monotonic() < deadline:
+        try:
+            proc = subprocess.Popen([docker_bin(), "rm", "-f", name], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            out, err = _reap(proc, deadline)
+            if name.encode() in (out or b"").splitlines() or b"already in progress" in (err or b""):
+                return
+        except OSError:
+            pass
+        time.sleep(max(0, min(CLEANUP_PAUSE_S, deadline - time.monotonic())))
+
+
 def run_container(argv, name, timeout):
-    """Run one container with a host-side timeout (container killed on expiry).
-    Returns (output bytes, exit code, timed_out, duration_s)."""
+    """Run one container with a host-side timeout. On expiry the client is killed, then the container is force-removed,
+    all within CLEANUP_BUDGET_S. Returns (output bytes, exit code, timed_out, duration_s)."""
     start = time.monotonic()
     timed_out = False
     proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         out, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         timed_out = True
-        subprocess.run([docker_bin(), "kill", name], capture_output=True, timeout=30)
-        # a container still in "created" state (never started) survives `kill` and `--rm`: force-remove it too
-        subprocess.run([docker_bin(), "rm", "-f", name], capture_output=True, timeout=30)
-        proc.kill()
-        out, _ = proc.communicate()
+        deadline = time.monotonic() + CLEANUP_BUDGET_S
+        proc.kill()  # first, so the client cannot go on to create or start the container
+        # only a short wait for the output, so that a held pipe leaves the rest of the budget for the removal
+        out = _reap(proc, time.monotonic() + min(1, CLEANUP_BUDGET_S / 4))[0] or e.stdout
+        _remove_container(name, deadline)
     return (out or b"")[:OUTPUT_CAP], proc.returncode, timed_out, round(time.monotonic() - start, 3)
 
 
@@ -124,7 +165,7 @@ def collect_suite(repo_dir, tests_dir, timeout=TIMEOUT_S, runner=None, modules=(
     out, code, timed_out, _ = run_container(
         docker_argv(name, repo_dir, tests_dir, command=["python", "-c", COLLECT_CODE, *modules], runner=runner), name, timeout)
     if timed_out:
-        raise codetask.PatchError("acceptance discovery timed out")
+        raise DiscoveryTimeout("acceptance discovery timed out")
     text = out.decode("utf-8", "replace")
     m = re.search(r"^WB_COLLECT (\{.*\})\s*$", text, re.M)
     if not m:
@@ -136,49 +177,70 @@ def discover(base_files, public_files, private_files, available=None, budget=Non
              regression=None):
     """Freeze-time check: each acceptance suite must import cleanly and collect >0 tests. Docker: dry collect-only
     on the BASE repo (no candidate, nothing runs). Without docker: ast-only static check. Returns the record.
-    Results are cached per process by the sha256 of the inputs (deterministic), so a repeat freeze is fast.
+    Results are cached per process by the inputs (deterministic), so a repeat freeze is fast. In docker mode each
+    successful suite is cached on its own: a retry after a timeout collects only the remaining ones.
     regression (conditional runs): base-snapshot test files, collected as one more suite."""
+    start = time.monotonic()
+    deadline = start + (DISCOVERY_BUDGET_S if budget is None else budget)
     suites = (("public", public_files), ("holdout", private_files))
     kw = {"runner": runner} if runner else {}
     if available is None:
         available = _available(runner)
-    key = (codetask.snapshot_sha256(base_files, exec_paths), json.dumps(runner or {}, sort_keys=True), codetask.files_sha256(public_files),
-           codetask.files_sha256(private_files), bool(available), tuple(regression or ()))
-    if key in _DISCOVERY_CACHE:
-        return dict(_DISCOVERY_CACHE[key])
+    inputs = (codetask.snapshot_sha256(base_files, exec_paths), json.dumps(runner or {}, sort_keys=True))
     if not available:
-        out = {"mode": "static", **{n: codetask.static_test_counts(f, n) for n, f in suites}}
-        if regression:
-            out["regression"] = codetask.static_test_counts({p: base_files[p] for p in regression}, "regression")
-        _DISCOVERY_CACHE[key] = out
-        return dict(out)
-    deadline = time.monotonic() + (DISCOVERY_BUDGET_S if budget is None else budget)
+        key = ("static", *inputs, codetask.files_sha256(public_files), codetask.files_sha256(private_files),
+               tuple(regression or ()))
+        if key not in _DISCOVERY_CACHE:
+            out = {"mode": "static", **{n: codetask.static_test_counts(f, n) for n, f in suites}}
+            if regression:
+                out["regression"] = codetask.static_test_counts({p: base_files[p] for p in regression}, "regression")
+            _DISCOVERY_CACHE[key] = out
+        return dict(_DISCOVERY_CACHE[key])
+    if regression:
+        suites += (("regression", {}),)
+    effective = json.dumps(settings(runner), sort_keys=True)
+    out, todo = {"mode": "docker"}, []
+    for name, files in suites:
+        key = ("docker", *inputs, effective, name, codetask.files_sha256(files),
+               tuple(regression) if name == "regression" else ())
+        out[name] = _DISCOVERY_CACHE.get(key)
+        if out[name] is None:
+            todo.append((name, files, key))
+    if not todo:
+        return out
     work = tempfile.mkdtemp(prefix="wb-discover-")
     try:
         os.chmod(work, 0o755)
         repo_dir = os.path.join(work, "repo")
         codetask.materialize(base_files, repo_dir, exec_paths=exec_paths)
-        out = {"mode": "docker"}
-        for name, files in suites + ((("regression", {}),) if regression else ()):
+        for name, files, key in todo:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise codetask.PatchError("acceptance discovery timed out (budget spent); nothing was frozen, "
-                                          "retry the freeze with the same key")
+                raise _timed_out(name, start)
             tests_dir = os.path.join(work, f"tests-{name}")
             codetask.materialize(files, tests_dir)
             modules = _modules(regression, runner) if name == "regression" else ()
-            res = collect_suite(repo_dir, tests_dir, timeout=left, **kw, **({"modules": modules} if modules else {}))
+            try:
+                res = collect_suite(repo_dir, tests_dir, timeout=left, **kw,
+                                    **({"modules": modules} if modules else {}))
+            except DiscoveryTimeout:
+                raise _timed_out(name, start) from None
             if res["import_errors"]:
                 raise codetask.PatchError(f"acceptance discovery: {name} suite fails to import "
                                           f"({res['import_errors']} import error(s)); nothing was frozen")
             if res["collected"] == 0:
                 raise codetask.PatchError(f"acceptance discovery: {name} suite collected 0 tests; files must be "
                                           f"bare test_*.py with unittest TestCase classes and test_ methods")
-            out[name] = res["collected"]
-        _DISCOVERY_CACHE[key] = out
-        return dict(out)
+            out[name] = _DISCOVERY_CACHE[key] = res["collected"]
+        return out
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _timed_out(name, start):
+    """The one timeout error of discover(); names the suite only, never its files."""
+    return codetask.PatchError(f"acceptance discovery timed out: {name} suite, {time.monotonic() - start:.1f}s after "
+                               f"the start; nothing was frozen, retry with the same key")
 
 
 def _modules(paths, runner):
@@ -190,7 +252,7 @@ def _modules(paths, runner):
 
 
 def run_suite(repo_dir, tests_dir, timeout=TIMEOUT_S, runner=None, modules=()):
-    """Run one suite in a container with a host-side timeout (container killed on expiry)."""
+    """Run one suite in a container with a host-side timeout (container removed on expiry)."""
     name = f"wb-run-{uuid.uuid4().hex[:12]}"
     out, exit_code, timed_out, duration = run_container(
         docker_argv(name, repo_dir, tests_dir, command=["python", "-m", "unittest", *modules] if modules else None,
