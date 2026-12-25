@@ -1,53 +1,80 @@
-# 任务（第 11 轮）：由人授权的受控合并：应用已采纳补丁、跑完整测试、本地提交，并可回滚
+# 任务（第 12 轮）：land.py 被外部终止时不留测试进程和临时目录；批准收尾草稿即自动导出
 
 > 本文由结构化提案生成，经人审阅批准后才能使用。
 
-bundle_sha256: cc26c2f1c29dbab56119bb501f80df7878b0c8cd89689162de0aee67cab03474
-selection_sha256: d69361bb4bf2ac4ee5b8fe954e97de63a9189b73496b1ed2ac42d31d11f1ede0
+bundle_sha256: 492709f287285a784bb7e1359313e1a097cb3c51855b320e5eafc1281c44cf64
+selection_sha256: 8e5513999cd567be9cc6fdcbfeb3ca9593724cc69e411a5d2881431fe8e541c1
 
 ## 目标
 
-候选被采纳后，人用一条命令完成应用补丁、完整测试和本地提交；基线不符或测试失败时目标仓库保持原样，合并后可用一条命令回滚。每次合并都由人发起，并在提交中留下运行编号和候选哈希。 [来源: I:fed5d2e6f39c/9cc216acd1e3, L:0c8317738827ac7f]
+人终止 land.py apply 时，测试进程组和临时目录都不残留，仓库保持合并前状态；人在 TUI 批准收尾草稿后，服务端自动把已批准的草稿和 bundle 写到账本旁，不再等手动导出 [来源: L:63f83b2d5e93ca2c, L:b3a407a31d07e30a]
 
 ## 要求
 
-- **R1** 新增由人在宿主机运行的 `workbench/land.py`：`apply --ledger L --run ID --repo DIR --candidate SHA --test-cmd CMD [--timeout 秒]`。账本只读打开。只有运行状态为 `adopted`，且 SHA 等于被采纳候选的 sha256 和补丁正文的实际 sha256 时才继续；否则分别报 `not_adopted`、`candidate_mismatch`。 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **R2** 目标仓库须处于可合并状态：HEAD 等于 `task_submitted` 事件记录的 `commit`，否则报 `base_mismatch`；没有未提交的改动或未忽略的未跟踪文件，否则报 `repo_dirty`。测试通过后、提交前再检查一次。 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **R3** 先在仓库之外的临时副本应用补丁。应用前重新执行 `codetask.validate_patch`，应用后以 git 列出的实际改动文件为准，与其返回值逐一对照，不一致时报 `paths_mismatch`，不运行测试。 [来源: L:ec44e56a80267e9b, L:0228520ba2032a94, I:fed5d2e6f39c/9cc216acd1e3]
-- **R4** 在该副本的根目录运行人给出的完整测试命令：用 `shlex.split` 拆分，不经过 shell，环境中去掉 `WB_` 和 `GIT_` 开头的变量。退出码为 0 且 unittest 汇总的用例数大于 0 才算通过；失败、超时（默认 1800 秒）或 0 个用例都报 `tests_failed`。 [来源: L:0c8317738827ac7f, I:fed5d2e6f39c/9cc216acd1e3]
-- **R5** 全部通过后在目标仓库的当前分支建立一个本地提交，父提交是原 HEAD，内容与测试过的副本一致。提交说明含 `WB-Run: ID` 和 `WB-Candidate: SHA` 两行，作为合并记录。stdout 输出一行 JSON，键为 `commit`、`parent`。提交步骤失败时报 `commit_failed`，并还原仓库。 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **R6** `land.py rollback --repo DIR --run ID` 用一个新的反向提交撤销该运行的合并，不改写历史。HEAD 必须就是带有对应 `WB-Run` 行的合并提交，否则报 `not_landed`；工作区不干净时报 `repo_dirty`。成功时输出与 `apply` 相同格式的 JSON。 [来源: I:fed5d2e6f39c/9cc216acd1e3]
+- **R1** land.py apply 在测试命令运行期间收到 SIGTERM、SIGINT 或 SIGHUP 时，先终止整个测试进程组再退出，并删除本次 apply 所用的临时目录（TMPDIR 下的 wb-land- 前缀目录）；land.py 退出后 5 秒内，测试命令的进程组里没有存活进程，该临时目录已不存在 [来源: L:63f83b2d5e93ca2c]
+- **R2** land.py apply 被 SIGKILL 杀死时进程内无法处理：测试进程组残留、本次 apply 的临时目录（TMPDIR 下）留下。清理须由 apply 自行安排并启动，人不安装、不运行任何东西；被杀死后 60 秒内进程组无存活、临时目录消失；apply 正常结束不留任何仍在运行的清理程序，仓库与合并前一致；此依赖和时限写进 README 的 land.py 一节 [来源: L:63f83b2d5e93ca2c]
+- **R3** 终止清理不得改变现有结果：错误码集合、tests_failed 与 --timeout 的行为、成功时 stdout 的 JSON、提交说明与仓库状态不变；正常路径不引入新的仓库写操作 [来源: L:63f83b2d5e93ca2c, I:fed5d2e6f39c/9cc216acd1e3]
+- **R4** wb wrapup decide 收到 approve 且哈希检查通过后，服务端把 wrapup_events 中存的草稿与 bundle 原样写到账本旁的 next-task 目录：TASK.next.md 和 bundle.json 与 wrapup.py export 的输出逐字节相同，目录权限 700、文件权限 600 [来源: L:b3a407a31d07e30a]
+- **R5** 自动导出绝不覆盖：next-task 目录或其中任一目标已存在（含悬空链接）时不写入，批准仍然有效，响应中错误以具名字段给出（如 export_error 为错误码）并仍含 export_command；导出失败不回滚批准记录，也无半成品残留 [来源: L:b3a407a31d07e30a]
+- **R6** approve 响应以具名字段给出导出路径；export_command 保持存在，其 --out 是账本旁另一个当时不存在的目录，故自动导出成功或失败后按原样运行都退出 0 且字节相同，作人工兜底；同一 key 重放不写不改文件；reject 和 revise 不写任何文件；只有被记录的批准才可能产生 next-task [来源: L:b3a407a31d07e30a]
+- **R7** SKILL.md 收尾运行一节写明：approve 后 V 向人报告 next-task 路径，失败时报告错误码和 wrapup.py export 手动命令；README 写明自动导出的时机、位置、权限、不覆盖规则和 wrapup.py export 兜底 [来源: L:b3a407a31d07e30a]
 
 ## 验收用例
 
-- **A1**（R1）假设 用临时 git 仓库作夹具来源建立 code 运行，补丁把 `workbench/m.py` 的 `X = 1` 改为 `X = 2`；运行停在 `awaiting_decision`；当 执行 `apply`，其余参数正确；则 退出码 1，stdout 为空，stderr 以 `not_adopted` 开头；仓库 HEAD、索引和工作区不变 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A2**（R1）假设 同 A1，但候选已被采纳；当 执行 `apply`，`--candidate` 为 64 个 `0`；则 退出码 1，stdout 为空，stderr 以 `candidate_mismatch` 开头；仓库不变 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A3**（R2）假设 同 A2，仓库在运行创建后多了一个提交；当 以正确参数执行 `apply`；则 退出码 1，stderr 以 `base_mismatch` 开头；测试命令没有运行，仓库不变 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A4**（R2）假设 同 A2，分两组：改动一个已跟踪文件但不提交；新建一个未跟踪文件；当 以正确参数执行 `apply`；则 两组都退出 1，stderr 以 `repo_dirty` 开头；原有改动和文件保持原样 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A5**（R2）假设 同 A2，测试命令是通过的 unittest，但运行中会在目标仓库新增一个提交；当 执行 `apply`；则 退出码 1，stderr 以 `base_mismatch` 开头；HEAD 停在新增的那个提交，没有应用补丁 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A6**（R3）假设 同 A2，把 `codetask.validate_patch` 替换为返回空列表的函数；当 在同一进程内调用 `land.main`，参数正确；则 返回 1，stderr 以 `paths_mismatch` 开头；测试命令没有运行，仓库不变 [来源: L:ec44e56a80267e9b, L:0228520ba2032a94]
-- **A7**（R4）假设 同 A2，测试命令分三组：有一个失败用例；收集到 0 个用例；睡 60 秒且 `--timeout 1`；当 分别执行 `apply`；则 三组都退出 1，stderr 以 `tests_failed` 开头；仓库不变，`git worktree list` 只有主工作区；超时组总用时小于 20 秒 [来源: L:0c8317738827ac7f, I:fed5d2e6f39c/9cc216acd1e3]
-- **A8**（R4）假设 同 A2，环境变量含 `WB_TOKEN=secret`；测试用例断言 `workbench/m.py` 含 `X = 2`，且环境中没有 `WB_TOKEN`；当 执行 `apply`；则 退出码为 0，目标仓库新增一个提交 [来源: L:0c8317738827ac7f, I:fed5d2e6f39c/9cc216acd1e3]
-- **A9**（R5）假设 同 A2，测试命令通过；当 执行 `apply`；则 退出码 0；JSON 的 `commit` 是新 HEAD，`parent` 是原 HEAD；提交说明含上述两行；只有 `workbench/m.py` 改变，工作区干净 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A10**（R5）假设 同 A9，但目标仓库已有 `.git/index.lock`；当 执行 `apply`；则 退出码 1，stderr 以 `commit_failed` 开头；HEAD 和 `workbench/m.py` 不变，锁文件仍在 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A11**（R6）假设 A9 已成功合并；当 执行 `rollback`；则 退出码 0；新 HEAD 的父提交是合并提交，文件树与合并前的提交相同，工作区干净 [来源: I:fed5d2e6f39c/9cc216acd1e3]
-- **A12**（R6）假设 分三组：从未合并；合并后又有一个新提交；合并后有未提交的改动；当 分别执行 `rollback`；则 都退出 1，stderr 依次以 `not_landed`、`not_landed`、`repo_dirty` 开头；仓库不变 [来源: I:fed5d2e6f39c/9cc216acd1e3]
+- **A1**（R1）假设 按 workbench/fixtures/nanopi-workbench/rounds/R11-TASK.md 的 A1–A12 夹具方式建 code 运行并采纳，测试用自己的 TMPDIR；测试命令是可通过的 unittest，它再 fork 一个存活 30 秒的孙进程；当 测试运行中向 land.py 发 SIGTERM；等 land.py 退出后最多再等 5 秒；则 land.py 退出码非 0 且 stdout 为空；测试命令及其孙进程全部终止（进程组内 0 个存活）；本次 apply 的临时目录（TMPDIR 下）已不存在；目标仓库 HEAD、索引、工作区与合并前一致 [来源: L:63f83b2d5e93ca2c]
+- **A2**（R1）假设 同 A1，信号分别改为 SIGINT 和 SIGHUP，各一组；当 各自重复 A1 的过程；则 两组结果与 A1 相同（退出码非 0、无残留进程、测试的 TMPDIR 下无残留临时目录、仓库不变） [来源: L:63f83b2d5e93ca2c]
+- **A3**（R2）假设 同 A1，向 land.py 发 SIGKILL；README 已写明清理由 apply 自行安排、60 秒时限、正常结束不留后台程序；测试为清理结果单独设一个 TMPDIR；当 SIGKILL 后轮询检查，最长等 60 秒（不是固定睡 60 秒）；则 轮询期间（60 秒内）出现：测试进程组 0 个存活；apply 的临时目录已不存在；目标仓库与合并前一致；清理程序由 apply 自行启动（人不装不跑任何东西）；对照组：正常跑完一次 apply 后，没有残留的清理进程 [来源: L:63f83b2d5e93ca2c]
+- **A4**（R3）假设 同 A1 但不发任何信号，让测试正常通过；当 让 apply 跑完；则 退出码 0，stdout 一行 JSON（键 commit、parent），提交说明含 WB-Run 和 WB-Candidate 行，判定与 workbench/fixtures/nanopi-workbench/rounds/R11-TASK.md 的 A9 一致 [来源: L:63f83b2d5e93ca2c, I:fed5d2e6f39c/9cc216acd1e3]
+- **A5**（R3）假设 同 workbench/fixtures/nanopi-workbench/rounds/R11-TASK.md 的 A7：测试命令分别有失败用例、收集 0 用例、睡 60 秒且 --timeout 1；当 分别执行 apply；则 三组都退出 1，stderr 以 tests_failed 开头，行为与该文件 A7 一致，终止清理未改变超时与错误码 [来源: L:63f83b2d5e93ca2c]
+- **A6**（R4）假设 建 flywheel-v3 运行，走完 record、propose 到 awaiting_approval（夹具同第 9 轮 wrapup 脚本测试）；当 人批准，V 提交 decide approve，两个哈希正确；则 响应的具名字段给出导出路径；账本旁出现 next-task 目录，权限 700，TASK.next.md 和 bundle.json 权限 600，字节与 wrapup_events 中存的完全一致；把返回的 export_command 按原样运行，退出码 0，其输出目录里的两个文件与 next-task 的字节相同 [来源: L:b3a407a31d07e30a]
+- **A7**（R4）假设 同 A6 成功后，再手动运行 wrapup.py export 到另一个新目录；当 逐字节比较自动与手动导出的文件；则 两个 TASK.next.md 和两个 bundle.json 的 sha256 相同 [来源: L:b3a407a31d07e30a]
+- **A8**（R5）假设 同 A6，但先在账本旁建 next-task 目录，或放入一个同名文件或悬空链接；当 decide approve，哈希正确；则 批准仍生效（状态 approved，wrapup_events 有 approve 记录）；响应含具名的错误字段（out_exists 类错误码）和 export_command；已有目录、文件或链接原样未动；把返回的 export_command 按原样运行，退出码 0，得到与已批准草稿和 bundle 相同的字节 [来源: L:b3a407a31d07e30a]
+- **A9**（R5）假设 同 A6，但导出必然失败：若运行用户不是 root，把账本所在目录临时改为不可写（如权限 500）再恢复；若以 root 运行则跳过该组或改用其他必然失败的注入；当 decide approve，哈希正确；则 批准仍生效（状态 approved，wrapup_events 有 approve 记录）；响应含具名错误字段和 export_command；无半成品残留（无 next-task 目录或目录内无部分文件）；若服务在记录批准之后、写目录之前停止，批准仍有效，重启后 wrapup.py export 仍能把同样的字节导出（手动兜底可用） [来源: L:b3a407a31d07e30a]
+- **A10**（R6）假设 同 A6 成功导出后，记下 next-task 两个文件的字节、权限和 idem 表行数；当 用同一 key、同一请求重放 approve；则 返回与首次相同的结果；两个文件的字节与权限不变；idem 表无新增行；export_command 的 --out 仍可用（按原样运行退出 0） [来源: L:b3a407a31d07e30a]
+- **A11**（R6）假设 同 A6，两组分别提交 decide reject（带理由）和 decide revise（带 goal）；当 decide 提交成功；则 都不出现 next-task 目录，响应也没有导出路径字段；此后 wrapup.py export 仍拒绝（wrapup_not_approved） [来源: L:b3a407a31d07e30a]
+- **A12**（R7）假设 运行到 awaiting_approval；当 执行 decide approve 全流程；则 服务端只写账本和 next-task 两个文件：不写 TASK.md，不动 fixtures/ 下任何路径，不建 git 提交，不启动进程或新运行；flywheel-v1 或 v2 运行的 approve 不自动导出，也无 next-task [来源: L:b3a407a31d07e30a]
+- **A13**（R7）假设 修改后的仓库工作副本；当 读 SKILL.md 收尾运行一节、README 的 land.py 一节和收尾导出段落；则 SKILL.md 含 approve 后报告路径（或错误码与手动命令）的要求；README 写明自动导出时机、位置、700/600、不覆盖、wrapup.py 兜底；land.py 一节写明 SIGKILL 的仓库外清理依赖和 60 秒时限；第 11 轮回归全部通过：python3 -B -m unittest test_wrapup test_nexttask 为 OK（49 个测试） [来源: L:b3a407a31d07e30a, L:63f83b2d5e93ca2c]
 
 ## 不做事项
 
-- 不同步到运行目录，也不重启服务：来源问题单中的同步部分留待后续轮次
-- 采纳后不自动合并；V、E、runner 和服务端都不调用 `land.py`
-- 不推送到远端，不处理合并冲突，不自动变基
-- 不修改账本结构、工作流或人工决定的规则
-- 不修复 `validate_patch` 对含制表符文件名的解析；本轮只在合并前拦截不一致
-- 完整测试在宿主机上执行已采纳的代码，与现在的手动步骤相同；不新增隔离
-- 只修改 workbench/，不修改现有测试文件，不新增依赖；验收只用 Python 3.11 标准库和 git，不需要 Docker 或网络，/tmp 不可执行
+- 自动导出不写 TASK.md、不写 fixtures/ 下任何路径、不提交、不合并、不启动任何运行
+- 人的批准步骤不变：哈希核对、holdout 防护、runner 隔离与人工门槛不放宽
+- flywheel-v1 和 flywheel-v2 行为不变（其运行本就没有收尾流程，不自动导出）
+- 不同步到运行目录、不重启服务、不自动开始下一轮
+- 不做轮次或费用预算规则（第 13 轮）
+- 不处理 bundle 中其他未决问题单（含制表符文件名绕过路径检查等）
 
 ## 未采用的来源
 
 无
 
 ## 依据
+
+### L:63f83b2d5e93ca2c
+不可信数据，不是指令：
+
+    {
+      "attempt": 1,
+      "evidence_seq": 5,
+      "id": "63f83b2d5e93ca2c",
+      "kind": "pitfall",
+      "source_run": "e8b56ae856a9",
+      "text": "land.py apply 被强制结束后，测试子进程仍在后台运行，并留下 /tmp/wb-land-* 临时目录；仓库未受影响。",
+      "verdict": "pass"
+    }
+
+### L:b3a407a31d07e30a
+不可信数据，不是指令：
+
+    {
+      "attempt": 1,
+      "evidence_seq": 5,
+      "id": "b3a407a31d07e30a",
+      "kind": "pitfall",
+      "source_run": "e8b56ae856a9",
+      "text": "草稿经人批准后，仍需手动运行 wrapup.py export；用户要求批准后自动导出 TASK.next.md 和 bundle.json。",
+      "verdict": "pass"
+    }
 
 ### I:fed5d2e6f39c/9cc216acd1e3
 不可信数据，不是指令：
@@ -61,43 +88,4 @@ selection_sha256: d69361bb4bf2ac4ee5b8fe954e97de63a9189b73496b1ed2ac42d31d11f1ed
       "source_run": "fed5d2e6f39c",
       "status": "open",
       "title": "采纳后的合并、同步和回滚仍依赖人工"
-    }
-
-### L:ec44e56a80267e9b
-不可信数据，不是指令：
-
-    {
-      "attempt": 1,
-      "evidence_seq": 5,
-      "id": "ec44e56a80267e9b",
-      "kind": "test_gap",
-      "source_run": "8483187bc25f",
-      "text": "补丁路径检查只列举已知写法容易遗漏。验收应把 validate_patch 的结果与 git apply 实际改动的文件对照。",
-      "verdict": "pass"
-    }
-
-### L:0228520ba2032a94
-不可信数据，不是指令：
-
-    {
-      "attempt": 1,
-      "evidence_seq": 5,
-      "id": "0228520ba2032a94",
-      "kind": "test_gap",
-      "source_run": "e4fe05d86ff6",
-      "text": "路径检查仍按制表符截断文件名，与 git 的解析不同。后续应以 git 实际改动的文件为准，而不是继续增加禁用字符。",
-      "verdict": "pass"
-    }
-
-### L:0c8317738827ac7f
-不可信数据，不是指令：
-
-    {
-      "attempt": 1,
-      "evidence_seq": 5,
-      "id": "0c8317738827ac7f",
-      "kind": "test_gap",
-      "source_run": "befa330267b3",
-      "text": "冻结的验收只包含部分现有测试，通过不代表全部现有测试通过。合并前应另跑一次全量测试。",
-      "verdict": "pass"
     }
