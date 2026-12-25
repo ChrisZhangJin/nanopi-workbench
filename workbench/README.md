@@ -192,7 +192,7 @@ python3 -B nanopi_pull.py --nanopi-bin "$(command -v nanopi)"   # exit 0 when aw
 
 `"workflow"` on a `code` run is opt-in: `flywheel-v1` (the version used by the demos), `flywheel-v2` (same nodes and edges, one validated template per step under `workflow/contracts/v2/`) or `flywheel-v3` (v2 plus the post-adoption wrap-up below). `wb next` returns the template of your current step as `contract`; in a v2 or v3 run with `human_gate`, V in `awaiting_decision` also gets H's (human review) template. Without `workflow` the run is a plain run.
 
-`wb-start.sh` (and `resident_setup.py --workflow auto`) picks the workflow in this order: `WB_WORKFLOW`, then `"workflow"` in the fixture's `fixture.json`, then `flywheel-v1`. A name not registered in `workbench.WORKFLOWS` is refused before anything starts. `fixtures/nanopi-workbench` selects `flywheel-v2`.
+`wb-start.sh` (and `resident_setup.py --workflow auto`) picks the workflow in this order: `WB_WORKFLOW`, then `"workflow"` in the fixture's `fixture.json`, then `flywheel-v1`. A name not registered in `workbench.WORKFLOWS` is refused before anything starts. `fixtures/nanopi-workbench` selects `flywheel-v3`.
 
 ## Conditional adoption, human actions and audit
 
@@ -235,7 +235,7 @@ Each run has its own ledger, so lessons and open issues are carried over by hand
    WB_WORKFLOW=flywheel-v2 WB_EXPERIENCE=bundle.json WB_EXPERIENCE_SHA256=<hex> ./wb-start.sh <task>
    ```
 
-   (`WB_WORKFLOW` is not needed when the fixture already selects `flywheel-v2`.) Issues become new open `shared` tickets with `origin`; E reads the lessons with `wb record experience` and must send `--experience-sha256` with each `submit-plan`.
+   (`WB_WORKFLOW` is not needed when the fixture already selects `flywheel-v2` or `flywheel-v3`.) Issues become new open `shared` tickets with `origin`; E reads the lessons with `wb record experience` and must send `--experience-sha256` with each `submit-plan`.
 
 ### Draft the next task from a bundle
 

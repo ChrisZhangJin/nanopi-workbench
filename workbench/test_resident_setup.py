@@ -266,7 +266,7 @@ class ResidentSetupWorkflow(unittest.TestCase):
             os.environ.pop("WB_WORKFLOW", None)
             self.assertEqual(rs.pick_workflow("textstats"), "flywheel-v1")
             self.assertEqual(rs.pick_workflow("durafmt"), "flywheel-v1")
-            self.assertEqual(rs.pick_workflow("nanopi-workbench"), "flywheel-v2")
+            self.assertEqual(rs.pick_workflow("nanopi-workbench"), "flywheel-v3")
             os.environ["WB_WORKFLOW"] = "flywheel-v1"
             self.assertEqual(rs.pick_workflow("nanopi-workbench"), "flywheel-v1")
             os.environ["WB_WORKFLOW"] = "nope"

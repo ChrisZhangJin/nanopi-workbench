@@ -1,5 +1,5 @@
 {"source": {"git": "/home/chris/workspace/nanopi-workbench-dev", "ref": "HEAD"},
- "workflow": "flywheel-v2",
+ "workflow": "flywheel-v3",
  "allowed_paths": ["workbench/"],
  "limits": {"snapshot_bytes": 2097152, "timeout_s": 300, "memory_mb": 512, "tmpfs_mb": 64},
  "image": "wb-runner-git:local",
