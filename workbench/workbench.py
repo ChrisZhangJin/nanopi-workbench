@@ -4,7 +4,7 @@
 The server never launches or pushes to agents. Clients pull GET /inbox, act, then POST /ack.
 Usage: WB_ADMIN_TOKEN=... python3 workbench.py <db_path> [port]   (port 0 = ephemeral; printed on stdout)
 """
-import hashlib, hmac, json, os, re, shlex, sqlite3, sys, threading, time, uuid
+import contextlib, hashlib, hmac, json, os, re, shlex, sqlite3, sys, threading, time, uuid
 from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
@@ -2092,7 +2092,8 @@ class Ledger:
             return self._wrap_commit(run, key, fingerprint, result, write)
 
     def wrapup_decide(self, token, request):
-        """V relays the human's approve / reject / revise. Approval is a ledger record only."""
+        """V relays the human's approve / reject / revise. Approval is committed to the ledger first; then the stored
+        draft and bundle are exported to next-task beside the ledger. A failed export never undoes the approval."""
         need = self._wrap_need
         with self.lock:
             run = self._wrap_v(token)
@@ -2133,8 +2134,14 @@ class Ledger:
             tid = uuid.uuid4().hex[:12] if has_goal else None
             result = {"ok": True, "status": status, "goal_ticket": tid}
             if decision == "approve":
-                out = os.path.join(os.path.dirname(self.path), "next-task")
-                result["export_command"] = self._wrap_command(run, "export", "--out", out)
+                beside = os.path.dirname(os.path.abspath(self.path))
+                manual, n = os.path.join(beside, f"next-task-{run}"), 1
+                while os.path.lexists(manual):
+                    n += 1
+                    manual = os.path.join(beside, f"next-task-{run}-{n}")
+                result["export_command"] = self._wrap_command(run, "export", "--out", manual)
+                # what a replay says if the process dies between the commit and the end of the export
+                result["export_error"] = "export_interrupted: use export_command"
             record = {**hashes, "decision": decision, "human_reply": reply, "reason": reason, "goal_ticket": tid,
                       "relayed_by": "V", "human_verified": False, "label": RELAY_LABEL}
             if decision == "revise":
@@ -2150,7 +2157,34 @@ class Ledger:
                     self._ticket_event(run, tid, "update", "V", {"note": RELAY_LABEL})
                 self._wrap_event(run, decision, status, record)
                 self._wrap_turn(run, "wrapup_approval", "wrapup" if decision == "revise" else None)
-            return self._wrap_commit(run, key, fingerprint, result, write)
+            self._wrap_commit(run, key, fingerprint, result, write)
+            return self._wrap_export(run, key, wrap, result) if decision == "approve" else result
+
+    def _wrap_export(self, run, key, wrap, result):
+        """Export the just approved wrap-up and record the outcome in its idempotency result; never raises for an
+        ordinary error, since the approval is already committed."""
+        result = {k: v for k, v in result.items() if k != "export_error"}
+        out = os.path.join(os.path.dirname(os.path.abspath(self.path)), "next-task")
+        try:
+            import handoff  # here: handoff and wrapup import this module
+            import wrapup
+            try:
+                wrapup.export(wrap, out)
+                result["export_path"] = out
+            except handoff.ExportError as e:
+                result["export_error"] = str(e)
+        except OSError as e:
+            result["export_error"] = f"out_unwritable: {out}: {e.strerror}"
+        except Exception as e:
+            result["export_error"] = f"export_failed: {type(e).__name__}"
+        try:
+            self.db.execute("UPDATE idem SET result=? WHERE run_id=? AND role='V' AND key=?",
+                            (json.dumps(result, sort_keys=True), run, key))
+            self.db.commit()
+        except Exception:
+            with contextlib.suppress(Exception):  # the provisional result stays; the caller gets the real one
+                self.db.rollback()
+        return result
 
     # --- observer dashboard (read-only) ------------------------------------------------------------------
     def _touch(self, run, role, kind, seq):

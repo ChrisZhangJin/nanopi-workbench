@@ -7,9 +7,10 @@ Usage: python3 -B land.py apply --ledger LEDGER --run RUN_ID --repo DIR --candid
 Run by the human on the host. The ledger is opened read-only (never through Ledger, which migrates tables).
 `apply` tests the patched tree in a temporary clone and commits only that tree; CMD runs adopted code on the host
 with no added isolation. Success prints one JSON line {commit, parent}. On a refusal stdout is empty, stderr starts
-with an error code and the exit status is 1. Nothing is pushed.
+with an error code and the exit status is 1. Nothing is pushed. SIGTERM, SIGINT or SIGHUP during `apply` kills the
+test process group, removes the temporary directory and exits 128+signum; a watcher process does that after SIGKILL.
 """
-import argparse, json, math, os, re, shlex, signal, sqlite3, stat, subprocess, sys, tempfile
+import argparse, contextlib, json, math, os, re, shlex, signal, sqlite3, stat, subprocess, sys, tempfile, threading
 sys.dont_write_bytecode = True
 from urllib.parse import quote
 
@@ -19,12 +20,104 @@ GIT_TIMEOUT = 300
 TAIL = 4000
 IDENTITY = {f"GIT_{who}_{key}": value for who in ("AUTHOR", "COMMITTER")
             for key, value in (("NAME", "workbench"), ("EMAIL", "workbench@localhost"))}
+# Cleans up after apply, on end-of-file of its stdin: also when apply was killed. argv: temp dir, name prefix.
+# stdin lines: the test process group to kill, or 0 for none.
+WATCHER = """
+import os, shutil, signal, stat, sys, time
+root, prefix = sys.argv[1:]
+lines = sys.stdin.buffer.read().split(b"\\n")[:-1]
+if lines and int(lines[-1]):
+    try:
+        os.killpg(int(lines[-1]), signal.SIGKILL)
+    except OSError:
+        pass
+deadline = time.monotonic() + 45
+while time.monotonic() < deadline:
+    found = [os.path.join(root, n) for n in os.listdir(root) if n.startswith(prefix)]
+    if not found:
+        break
+    for top in found:
+        todo = [top]
+        while todo:  # user-writable before removal; symlinks are not followed
+            path = todo.pop()
+            try:
+                mode = os.lstat(path).st_mode
+                if stat.S_ISDIR(mode):
+                    os.chmod(path, stat.S_IMODE(mode) | 0o700)
+                    with os.scandir(path) as entries:
+                        todo += [e.path for e in entries if e.is_dir(follow_symlinks=False)]
+            except OSError:
+                pass
+        shutil.rmtree(top, ignore_errors=True)
+    time.sleep(0.2)
+"""
 
 
 class Refused(Exception):
     def __init__(self, code, msg, detail=""):
         super().__init__(f"{code}: {msg}")
         self.detail = detail
+
+
+class Interrupted(BaseException):
+    """A handled signal; BaseException so that the cleanup on the way out runs and nothing swallows it."""
+
+
+@contextlib.contextmanager
+def signals():
+    """Turn SIGTERM, SIGINT and SIGHUP into Interrupted (main thread only); yields a function that mutes them."""
+    old = {}
+
+    def quiet():
+        for s in old:
+            signal.signal(s, lambda *_: None)  # not SIG_IGN, which children would inherit
+
+    def stop(signum, frame):
+        quiet()
+        raise Interrupted(signum)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                if signal.getsignal(s) not in (signal.SIG_IGN, None):  # ignored stays ignored (nohup)
+                    old[s] = signal.getsignal(s)
+                    signal.signal(s, stop)
+        yield quiet
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
+def tell(fd, group):
+    """Tell the watcher which process group to kill (0: none)."""
+    try:
+        os.write(fd, b"%d\n" % group)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def watcher(tempdir, prefix):
+    """Run WATCHER; yields the write end of its pipe, which only this process holds."""
+    read_end, write_end = os.pipe()
+    proc = None
+    try:
+        try:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("WB_")}
+            proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", WATCHER, tempdir, prefix], cwd="/", env=env,
+                                    stdin=read_end, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+        finally:
+            os.close(read_end)
+        yield write_end
+    finally:
+        os.close(write_end)
+        if proc:
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 def git(cwd, *args, code="commit_failed", stdin=None, env=None, ok=(0,)):
@@ -135,7 +228,7 @@ def patched_copy(repo, tmp, base, patch, allowed_paths):
     return copy, line(copy, "write-tree", code="patch_rejected")
 
 
-def run_tests(command, root, timeout):
+def run_tests(command, root, timeout, report=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WB_", "GIT_"))}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
@@ -143,8 +236,11 @@ def run_tests(command, root, timeout):
             if not argv:
                 raise ValueError("empty command")
             proc = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                    start_new_session=True)
+                                    start_new_session=True,
+                                    preexec_fn=None if report is None else lambda: tell(report, os.getpid()))
         except (OSError, ValueError) as e:
+            if report is not None:
+                tell(report, 0)  # a child that failed to exec has registered and is already reaped
             raise Refused("tests_failed", f"cannot run the test command: {e}")
         try:
             status = proc.wait(timeout)
@@ -155,6 +251,8 @@ def run_tests(command, root, timeout):
                 os.killpg(proc.pid, signal.SIGKILL)  # leftover children too
             except (ProcessLookupError, PermissionError):
                 pass
+            if report is not None:
+                tell(report, 0)  # before the reap below, so that a reused id is never killed
             proc.wait()
         out.seek(0)
         err.seek(0)
@@ -291,7 +389,7 @@ def commit(repo, old, tree, message, ref):
     return {"commit": new, "parent": old}
 
 
-def apply(args):
+def apply(args, landed=lambda: None):
     patch, sha, base, allowed_paths = read(args.ledger, args.run)
     if args.candidate != sha or not isinstance(patch, str) or codetask.sha256_text(patch) != sha:
         raise Refused("candidate_mismatch", "--candidate, the adopted sha256 and the patch text do not all agree")
@@ -299,19 +397,23 @@ def apply(args):
         raise Refused("base_mismatch", "the run records no base commit")
     repo = top_level(args.repo)
     branch = check_repo(repo, base)
-    with tempfile.TemporaryDirectory(prefix="wb-land-", ignore_cleanup_errors=True) as tmp:
-        if os.path.commonpath([repo, os.path.realpath(tmp)]) == repo:
-            raise Refused("commit_failed", f"the temporary directory {tmp} is inside the repository; set TMPDIR")
-        copy, tree = patched_copy(repo, tmp, base, patch, allowed_paths)
-        run_tests(args.test_cmd, copy, args.timeout)
-        check_repo(repo, base, branch)
-        index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
-        git(repo, "read-tree", base, env=index)
-        git(repo, "apply", "--cached", "--whitespace=nowarn", stdin=patch.encode(), env=index)
-        if line(repo, "write-tree", env=index) != tree:
-            raise Refused("commit_failed", "the tree built in the repository differs from the tested tree")
-        message = f"Land workbench run {args.run}\n\nWB-Run: {args.run}\nWB-Candidate: {sha}\n"
-        return commit(repo, base, tree, message, branch)
+    tempdir, prefix = os.path.abspath(tempfile.gettempdir()), f"wb-land-{os.urandom(8).hex()}-"
+    with watcher(tempdir, prefix) as report:  # started before the directory exists; waits for it after its removal
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=tempdir, ignore_cleanup_errors=True) as tmp:
+            if os.path.commonpath([repo, os.path.realpath(tmp)]) == repo:
+                raise Refused("commit_failed", f"the temporary directory {tmp} is inside the repository; set TMPDIR")
+            copy, tree = patched_copy(repo, tmp, base, patch, allowed_paths)
+            run_tests(args.test_cmd, copy, args.timeout, report)
+            check_repo(repo, base, branch)
+            index = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            git(repo, "read-tree", base, env=index)
+            git(repo, "apply", "--cached", "--whitespace=nowarn", stdin=patch.encode(), env=index)
+            if line(repo, "write-tree", env=index) != tree:
+                raise Refused("commit_failed", "the tree built in the repository differs from the tested tree")
+            message = f"Land workbench run {args.run}\n\nWB-Run: {args.run}\nWB-Candidate: {sha}\n"
+            result = commit(repo, base, tree, message, branch)
+            landed()  # from here on a signal must not turn a landed commit into a failure
+            return result
 
 
 def rollback(args):
@@ -348,17 +450,24 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     p.add_argument("--run", required=True)
     args = ap.parse_args(argv)
+    result = None
     try:
-        result = apply(args) if args.cmd == "apply" else rollback(args)
+        with signals() if args.cmd == "apply" else contextlib.nullcontext() as quiet:
+            result = apply(args, quiet) if args.cmd == "apply" else rollback(args)
+            print(json.dumps(result), flush=True)  # still inside: a signal after landing stays muted
+    except Interrupted as e:
+        print(f"interrupted by {signal.Signals(e.args[0]).name}", file=sys.stderr)
+        return 128 + e.args[0]
     except Refused as e:
         print(e, file=sys.stderr)
         if e.detail:
             print(e.detail, file=sys.stderr)
         return 1
     except OSError as e:
+        if result is not None:
+            raise  # printing the result failed: the commit exists, so this is not commit_failed
         print(f"commit_failed: {e}", file=sys.stderr)
         return 1
-    print(json.dumps(result))
     return 0
 
 

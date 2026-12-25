@@ -260,7 +260,7 @@ Outputs are new mode-600 files; an existing path is refused. A failure exits 1, 
 
 ## Post-adoption wrap-up (`flywheel-v3`)
 
-When a `flywheel-v3` run reaches `adopted` (by the human or by policy), V gets a work item and, without being asked, closes and opens tickets, records the lessons (`wb wrapup record`) and submits the next-task proposal (`wb wrapup propose`). The server renders the draft and builds the bundle. The human reads the draft and answers in V's TUI with approve, reject or revise (which may state a new goal); V relays the answer (`wb wrapup decide`, recorded as unverified). Approval is only a ledger record: nothing is written to `TASK.md`, merged or started. The states are `record` → `draft` → `awaiting_approval` → `approved` or `rejected` (`revise` returns to `draft`).
+When a `flywheel-v3` run reaches `adopted` (by the human or by policy), V gets a work item and, without being asked, closes and opens tickets, records the lessons (`wb wrapup record`) and submits the next-task proposal (`wb wrapup propose`). The server renders the draft and builds the bundle. The human reads the draft and answers in V's TUI with approve, reject or revise (which may state a new goal); V relays the answer (`wb wrapup decide`, recorded as unverified). On approval the server automatically writes the approved `TASK.next.md` and `bundle.json` to `<root>/next-task`, beside the ledger (directory mode 700, files 600), and the reply carries `export_path`. It never overwrites anything that already exists there; a failed export (`export_error`, starting with an error code) does not undo the approval, and `wrapup.py export` below is the manual fallback. Nothing is written to `TASK.md`, merged or started. The states are `record` → `draft` → `awaiting_approval` → `approved` or `rejected` (`revise` returns to `draft`).
 
 The human reads and exports on the host (V hands over these commands with absolute paths and never runs them; the ledger is opened read-only):
 
@@ -288,6 +288,8 @@ python3 -B workbench/land.py rollback --repo DIR --run <run_id>
 
 Success prints one JSON line `{commit, parent}`. A refusal exits 1, prints nothing on stdout, and stderr starts with one of `source_not_found`, `not_adopted`, `candidate_mismatch`, `base_mismatch`, `repo_dirty`, `patch_rejected`, `paths_mismatch`, `tests_failed`, `commit_failed`, `not_landed`. A failed commit step restores the repository; if it cannot, the message says so. An added file is never written over an existing one. Repository commit hooks are not run, the commit identity is `workbench`, user and system git config are ignored, and nothing is pushed or synced.
 
+SIGTERM, SIGINT or SIGHUP sent to `apply` kills the whole test process group, removes the temporary `wb-land-*` directory, prints one line on stderr naming the signal and exits 128 + the signal number with nothing on stdout; the repository is left unchanged. A signal that was already ignored (as under `nohup`) stays ignored, and once the commit has landed `apply` still reports success. SIGKILL cannot be handled inside the process, so `apply` itself starts a small cleanup process outside the repository (you install and run nothing): if `apply` is killed, it kills the test process group and removes the directory within 60 s. No cleanup process remains after a normal end. Limits: a test process that starts its own session is not in the group and survives; if the cleanup process is killed too (for example with a whole container or cgroup), processes and the directory are left behind; SIGKILL during the short commit step can leave the repository in a state to check by hand.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -295,7 +297,7 @@ Success prints one JSON line `{commit, parent}`. A refusal exits 1, prints nothi
 - `wb`: stdlib CLI client (`WB_URL`, `WB_TOKEN` from env; prints JSON; never prints the token).
 - `handoff.py`: human-run export of a finished run's experience bundle (read-only on the ledger).
 - `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
-- `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger).
+- `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger); the server reuses its export on approval.
 - `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger).
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
