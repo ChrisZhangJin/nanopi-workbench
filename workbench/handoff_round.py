@@ -100,6 +100,11 @@ def read_ledger(ledger):
         wrap.update({k: v for k, v in (("draft", draft), ("bundle", bundle)) if v is not None})
     last = json.loads(rows[approved[-1]][1])
     wrap.update(draft_sha256=last.get("draft_sha256"), bundle_sha256=last.get("bundle_sha256"))
+    try:  # workbench.py freezes {id, version, sha256}
+        workflow = json.loads(workflow)["id"]
+    except (ValueError, TypeError, KeyError):
+        workflow = None
+    need(isinstance(workflow, str), "the run records no readable workflow id")
     return run, json.loads(spec).get("fixture"), workflow, wrap, rows[-1][0]
 
 
