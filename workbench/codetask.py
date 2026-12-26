@@ -325,11 +325,45 @@ def normalize_acceptance(payload):
 
 
 _DIFF_HDR = re.compile(r"^diff --git a/(\S+) b/(\S+)$")
+_HUNK_HDR = re.compile(r"@@ -[0-9]{1,9}(?:,([0-9]{1,9}))? \+[0-9]{1,9}(?:,([0-9]{1,9}))? @@")  # text may follow
+# what may follow a tab after a ---/+++ name; git reads anything else there as part of the name in some sections
+_NAME_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?: [+-][0-9]{2}:?[0-9]{2})?")
 
 
 def _patch_lines(patch):
     """Lines as git sees them: broken at LF only (never at CR, form feed, U+2028, ...); a final CR is dropped."""
     return [line.removesuffix("\r") for line in patch.split("\n")]
+
+
+def _header_lines(patch):
+    """The lines of `patch` outside hunk bodies, `@@` lines included. As in git, a body ends when both line counts of
+    its `@@ -` line are used up, so a removed line `-- x` (`--- x` in the diff) is not read as a header."""
+    lines = _patch_lines(patch)
+    if lines[-1] == "":
+        lines.pop()  # what split() leaves after the final LF is not an empty context line
+    old = new = 0  # lines still expected in the current hunk body
+    for line in lines:
+        if old or new:
+            kind = line[:1]
+            if kind in ("", " "):
+                old, new = old - 1, new - 1
+            elif kind == "-":
+                old -= 1
+            elif kind == "+":
+                new -= 1
+            elif not line.startswith("\\ "):
+                raise PatchError(f"corrupt hunk: unexpected line {line[:80]!r}")
+            if old < 0 or new < 0:
+                raise PatchError(f"corrupt hunk: more lines than announced at {line[:80]!r}")
+            continue
+        if line.startswith("@@ -"):
+            m = _HUNK_HDR.match(line)
+            if not m:
+                raise PatchError(f"unsupported hunk header {line[:80]!r}")
+            old, new = (1 if n is None else int(n) for n in m.groups())
+        yield line
+    if old or new:
+        raise PatchError("corrupt hunk: the patch ends inside a hunk body")
 
 
 def _check_mode(line):
@@ -361,7 +395,8 @@ def patch_paths(patch):
         raise PatchError(f"patch exceeds cap {PATCH_CAP} bytes")
     paths = set()
     headers, in_header = 0, False  # git reads mode lines only between "diff --git" and the first hunk
-    for line in _patch_lines(patch):
+    null_sides = set()  # in such a header, the ---/+++ lines git reads as "no file" when they say /dev/null
+    for line in _header_lines(patch):
         if line.startswith("@@"):
             in_header = False
         elif line.startswith("diff --git "):
@@ -370,17 +405,22 @@ def patch_paths(patch):
             if not m:
                 raise PatchError(f"unsupported diff header {line[:80]!r} (quoted or spaced paths)")
             headers += 1
+            null_sides = set()
             paths.update(m.groups())
         elif line.startswith("GIT binary patch") or (line.startswith("Binary files ") and line.endswith(" differ")):
             raise PatchError("binary diffs are not allowed")
         elif line.startswith(("--- ", "+++ ")):
-            name = line[4:].split("\t")[0]
+            name, _, rest = line[4:].partition("\t")
+            if rest and not _NAME_TIME.fullmatch(rest):
+                raise PatchError(f"unsupported file name {line[4:84]!r}")
             if name != "/dev/null":
                 if not name.startswith(("a/", "b/")):
                     raise PatchError(f"unexpected file name {name[:80]!r}")
                 if "\r" in name or " " in name:
                     raise PatchError(f"unsupported file name {name[:80]!r}")
                 paths.add(name[2:])
+            elif in_header and line[:4] not in null_sides:  # git would take it for the file dev/null
+                raise PatchError("unexpected file name '/dev/null' without a new/deleted file mode line before it")
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             name = line.split(" ", 2)[2]
             if "\r" in name:
@@ -389,6 +429,10 @@ def patch_paths(patch):
         elif in_header and line.startswith(("new file mode ", "deleted file mode ", "old mode ", "new mode ",
                                             "index ")):
             _check_mode(line)
+            if line.startswith("new file mode "):
+                null_sides.add("--- ")
+            elif line.startswith("deleted file mode "):
+                null_sides.add("+++ ")
     if headers == 0:
         raise PatchError("not a git diff (no 'diff --git' header)")
     return paths
@@ -397,7 +441,7 @@ def patch_paths(patch):
 def _refuse_old_new_renames(patch):
     """git apply accepts `rename old/new` as aliases of `rename from/to`, but patch_paths does not read their paths."""
     in_header = False
-    for line in _patch_lines(patch):
+    for line in _header_lines(patch):
         if line.startswith("@@"):
             in_header = False
         elif line.startswith("diff --git "):
@@ -661,7 +705,7 @@ def inspect_change(files, exec_paths, patch):
     deletions, renames, copies, mode changes, new executables and anything but regular files are unsafe."""
     paths = patch_paths(patch)
     unsafe = any(line.startswith(_UNSAFE_HDR) or (line.startswith("new file mode ") and _check_mode(line) & 0o111)
-                 for line in _patch_lines(patch)) \
+                 for line in _header_lines(patch)) \
         or set(patched_exec_paths(exec_paths, patch)) != set(exec_paths)
     with tempfile.TemporaryDirectory(prefix="wb-policy-") as d:
         materialize(files, d, exec_paths=exec_paths)
