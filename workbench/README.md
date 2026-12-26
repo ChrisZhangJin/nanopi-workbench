@@ -104,6 +104,7 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 - `WB_WATCH_TOKEN` is the per-run watch token from `POST /runs` (`watch_tokens.E`). It can only call `GET /inbox/summary`; every other endpoint returns 403, so even a misconfigured command cannot ack, consume, say or submit.
 - `wb inbox --watch` prints one line: `{"count":N,"keys":["<id>",...]}` (work items only, chat excluded, keys as strings). It never acks and never prints a token.
 - The sidecar never acks. Acking happens only in the session, after `wb submit`.
+- Reruns: set `WB_ENV_FILE` to a mode-600 env file (e.g. `ROOT/env/E.env`) and use `command = "wb inbox --watch"`. `wb` then takes `WB_URL` and the token from the file only, so replacing the file switches to the new run. Keys become `<run>.<id>`, with `.rN` added after N * 30 minutes unacked (not for `awaiting_decision` / `wrapup_approval`), so a stalled item notifies again. An unreachable server prints `{"count":0,"keys":[]}` with exit 0; every other failure exits 1.
 
 ## Watch the run in a browser (read-only dashboard)
 
@@ -330,6 +331,18 @@ Run the same command again to resume. Before the fast-forward it starts over; af
 
 The record has one JSON line per step start and end, each with the SHA-256 of the previous line. `verify-record` reports changed lines (`record_broken`, with the line number), but the chain cannot detect an edit to the last line or lines removed from the end. Its `shadow` field says what an automatic ruling would have been (by path class and evidence); it changes nothing.
 
+## Keeping resident TUIs going round after round (`resident_loop.py`)
+
+Human-run on the host, from the LIVE copy. It gives E and V a fixed directory each; once the current run's draft is approved and exported, it runs `handoff_round.py`, runs the new start script and points both TUIs' env files at the new run. Adoption and draft approval stay with the human.
+
+```sh
+python3 -B resident_loop.py init --resident DIR --root <root>     # once; prints DIR/E/run.sh and DIR/V/run.sh
+python3 -B resident_loop.py run --resident DIR --repo DIR --live DIR [--once] [--interval SECONDS]
+python3 -B resident_loop.py reset --resident DIR                  # after fixing the cause of a failure_limit
+```
+
+It never forces, replaces, re-lands or pushes anything. Usage, exit codes and limits: [docs/guides/resident-ev.md](docs/guides/resident-ev.md).
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -340,6 +353,8 @@ The record has one JSON line per step start and end, each with the SHA-256 of th
 - `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger); the server reuses its export on approval.
 - `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger), and `sync` / `unsync` of HEAD's `workbench/` to a run directory, with backup.
 - `handoff_round.py`: human-run hand-over from an adopted run with an approved draft to a ready start script.
+- `resident_loop.py`: human-run `init` / `run` / `reset` that hands an approved run over, starts the next one and switches the resident TUIs to it.
+- `envfile.py`: reads the `KEY=VALUE` env files used by `wb` and `resident_loop.py`; parsed, never executed.
 - `handoff_count.py`: runs the tests for `handoff_round.py` and notes the discovered and run counts.
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.

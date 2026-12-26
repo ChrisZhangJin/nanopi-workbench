@@ -63,7 +63,7 @@ Roles 与 scopes（硬编码在 `SCOPES`）：
 
 | 方法 路径 | token | 作用 |
 |---|---|---|
-| GET /inbox/summary | watch 或同 role 的 role token | `{"count": N, "keys": ["<id>", ...]}`：仅 work item（不含 chat），keys 为字符串、升序、最多 1000 个 |
+| GET /inbox/summary | watch 或同 role 的 role token | `{"count": N, "keys": ["<id>", ...]}`：仅 work item（不含 chat），keys 为字符串、升序、最多 1000 个。`?detail=1` 另加 `run`（run id）和 `items: [{"id", "kind", "age_s"}]`（同样的前 1000 行；`age_s` = 账本当前时间 - 该事件的 `events.at`，最小 0）；token 规则相同，只读 |
 
 - 其他所有端点对 watch token 返回 403（含 ack、next、say、transition、show、inbox 列表、task、timeline、whoami）。whoami 不返回 watch 标记（不为 sidecar 增加 API 面）。
 - 推荐 sidecar 配置（nanopi 侧见 `nanopi/docs/design/watch-sidecar.md` §3.1）：

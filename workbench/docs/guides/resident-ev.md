@@ -118,3 +118,46 @@ normal exit.
 - `ignored 1 project [[watch]]`: project not trusted; launch with `-a` or answer the trust prompt.
 - Watch in backoff or paused: run `/watch` in the TUI; check `wb inbox --watch` by hand with the env loaded.
 - No work moving: `tail ROOT/runner.log` and `ROOT/server.log`.
+
+## 7. Round after round (`resident_loop.py`)
+
+`resident_loop.py` keeps one E TUI and one V TUI open across rounds. Run it from the **LIVE copy** of
+`workbench/`: `run.sh` and the watch use the `wb` beside `resident_loop.py`, and the handoff is run by the
+`handoff_round.py` beside it.
+
+```sh
+cd LIVE   # the run directory's workbench/
+python3 -B resident_loop.py init --resident ~/resident --root ROOT   # ROOT: the run that is running now
+~/resident/E/run.sh    # terminal 1 (extra arguments such as --model NAME go to nanopi)
+~/resident/V/run.sh    # terminal 2
+python3 -B resident_loop.py run --resident ~/resident --repo REPO --live LIVE   # terminal 3
+python3 -B resident_loop.py reset --resident ~/resident   # only after fixing the cause of a failure_limit
+```
+
+`init` needs a `ROOT` with `pids` and both env files, refuses an existing `DIR` and starts nothing. Each role
+gets `DIR/<role>/wb.env` (mode 600), a watch config and `run.sh`; `DIR/current` names the run in use. The TUIs
+read the env file through `WB_ENV_FILE`, so a switch needs no restart.
+
+`run` checks at once and then every `--interval` seconds (default 30); `--once` checks once. Nothing happens
+until the current run's wrap-up is `approved` and `ROOT/next-task` holds `TASK.next.md` and `bundle.json`. Then
+it hands over, runs `<runs>/next-start-<run_id>.sh`, waits up to 15 s for the new run's server and switches. A
+killed or interrupted loop can simply be run again; a handoff or start that was running goes on by itself.
+**Adoption and draft approval stay with the human**, in V's TUI. Steps are in `DIR/loop-record.jsonl`.
+
+| Exit status / message | Meaning |
+|---|---|
+| 0 | switched, or nothing to do (`--once`); `reset` or `init` done |
+| 1, `busy: another loop holds ...` | one loop (`run` or `reset`) per `DIR`; nothing was changed |
+| 1, `busy: a step of an earlier loop ...` | the handoff or start of a killed loop still runs; try again later |
+| 1, `failure_limit: ...` | 3 failed steps for this run; both modes stop. Fix the cause, then `reset` |
+| 1, another code | a handoff code (see the README), `start_failed`, `no_new_run`, `scan_failed` (a run's `pids` cannot be read), `run_ambiguous` or `new_run_unconfirmed` |
+| 130 / 143 | interrupted by SIGINT / SIGTERM; the running step goes on |
+
+Without `--once` the loop retries a failed step at the next check until the limit. Only a completed switch or
+`reset` clears the count. After `run_ambiguous` stop the extra run yourself; after `new_run_unconfirmed` check the
+new run's server (the loop does not start it again while its `pids` file is there).
+
+**Do not mix a hand-made handoff and start with the loop** for the same resident directory: the loop only
+accepts a run that appeared after its own handoff step, and `DIR/current` would not follow yours.
+
+Behaviour with a real nanopi across several rounds is untested; the tests use fake handoff and start scripts.

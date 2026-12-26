@@ -5,7 +5,7 @@ description: Pull-inbox workbench client. Use when acting as an agent role (E, V
 
 # workbench
 
-Pull-only task board: the server never wakes you. Environment: `WB_URL`, `WB_TOKEN` (one role token for one run). Nothing else is needed; no `whoami` or `inbox` call is required.
+Pull-only task board: the server never wakes you. Environment: `WB_URL`, `WB_TOKEN` (one role token for one run). Nothing else is needed; no `whoami` or `inbox` call is required. `WB_ENV_FILE` (a file `wb` reads itself) may replace `WB_URL`/`WB_TOKEN`; never print its content.
 
 A `[watch workbench]` notice in your session means new work: run `wb next`.
 

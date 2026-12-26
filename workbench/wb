@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """wb: stdlib client for the pull-inbox workbench. Reads WB_URL and WB_TOKEN from the environment.
 
+WB_ENV_FILE: when set (even empty), WB_URL and the token come only from that file (KEY=VALUE, shell quoting, parsed and
+never executed; yours, mode 600), never from the environment: `inbox --watch` uses WB_WATCH_TOKEN, every other command
+WB_TOKEN. It is read once per process. In this mode `inbox --watch` prints keys "<run>.<id>", with ".rN" added after
+N * 30 minutes unacked (never for awaiting_decision, wrapup_approval: they wait for a human). If no connection to the
+server can be established it prints {"count":0,"keys":[]}, explains on stderr and exits 0; other failures exit 1.
+
 Commands (all print JSON on stdout; errors go to stderr with exit 1):
   wb whoami | wb next | wb inbox [--work] | wb show [ID] [--timeline] | wb ack ID | wb say TEXT --key K
   `wb next`: first unacked work item + its event + run + allowed submit targets + pending chat texts (chat is
@@ -48,35 +54,113 @@ Code runs (run.kind == "code"):
   wb submit-patch DIR --key K [--attempt N]   `git diff` vs that commit (new files included) -> candidate_ready
 The token is never printed. Keys make retries safe: the same key returns the original result.
 """
-import argparse, json, os, re, subprocess, sys
+import argparse, errno, json, math, os, re, socket, subprocess, sys
 sys.dont_write_bytecode = True  # wb is run via its shebang too; keep the workbench dir free of __pycache__
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import codetask
+import envfile
+from http.client import HTTPConnection, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
+
+
+_env_conn = None  # (base, token) from WB_ENV_FILE; read once, so all requests of a command stay on one run
+
+
+def redact(text):
+    """In WB_ENV_FILE mode, hide the token (also in its repr form) in a message."""
+    if _env_conn:
+        token = _env_conn[1]
+        text = text.replace(token, "***").replace(repr(token)[1:-1], "***")
+    return text
 
 
 def fail(msg):
-    sys.exit(f"wb: error: {msg}")
+    sys.exit(redact(f"wb: error: {msg}"))
 
 
 # POST /transition may run freeze-time discovery (cold docker: tens of seconds). Its client timeout must exceed
 # runner_code.DISCOVERY_BUDGET_S so a freeze answers (or refuses) before wb gives up; other calls keep 30 s.
 TRANSITION_TIMEOUT_S = 90
+UNREACHABLE = object()  # not None: a server can reply `null`
+WATCH_TIMEOUT_S = 8  # WB_ENV_FILE watch only: nanopi stops a watch command after 10 s
+HUMAN_WAIT_KINDS = ("awaiting_decision", "wrapup_approval")  # never get a stall suffix
+STALL_S = 1800
 
 
-def request(method, path, data=None):
-    base = os.environ.get("WB_URL", "").rstrip("/")
-    token = os.environ.get("WB_TOKEN", "")
-    if not base:
-        fail("WB_URL is not set")
-    if not token:
-        fail("WB_TOKEN is not set")
+def connection(token_key):
+    global _env_conn
+    if "WB_ENV_FILE" not in os.environ:
+        base = os.environ.get("WB_URL", "").rstrip("/")
+        token = os.environ.get("WB_TOKEN", "")
+        if not base:
+            fail("WB_URL is not set")
+        if not token:
+            fail("WB_TOKEN is not set")
+        return base, token
+    if _env_conn is None:
+        path = os.environ["WB_ENV_FILE"]
+        try:
+            values = envfile.load(path, ("WB_URL", token_key))
+        except envfile.EnvFileError as e:
+            fail(e)
+        # http.client would raise an exception that quotes the header
+        if any(c < " " or c == "\x7f" or c > "\xff" for c in values[token_key]):
+            fail(f"env file {path!r}: {token_key} cannot go into an HTTP header")
+        _env_conn = values["WB_URL"].rstrip("/"), values[token_key]
+    return _env_conn
+
+
+def marking(cls):
+    """An http.client connection class that marks errors raised while the TCP connection was being established."""
+    class Marking(cls):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            create = self._create_connection
+
+            def connect(*a, **k):
+                try:
+                    return create(*a, **k)
+                except OSError as e:
+                    e.never_connected = True
+                    raise
+            self._create_connection = connect
+    return Marking
+
+
+class WatchHTTP(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(marking(HTTPConnection), req)
+
+
+class WatchHTTPS(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(marking(HTTPSConnection), req)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """A redirect is an HTTP reply (error): following it could report an unreachable target as no work."""
+    def redirect_request(self, *args):
+        return None
+
+
+def unreachable(reason):
+    if not getattr(reason, "never_connected", False):
+        return False
+    return (isinstance(reason, (socket.gaierror, ConnectionRefusedError, socket.timeout))
+            or reason.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN))
+
+
+def request(method, path, data=None, watch=False):
+    """One API call. watch=True (WB_ENV_FILE only) uses the watch token and returns UNREACHABLE if so."""
+    base, token = connection("WB_WATCH_TOKEN" if watch else "WB_TOKEN")
     req = Request(base + path, method=method, data=None if data is None else json.dumps(data).encode(),
                   headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    open_url = build_opener(WatchHTTP, WatchHTTPS, NoRedirect).open if watch else urlopen
+    timeout = WATCH_TIMEOUT_S if watch else TRANSITION_TIMEOUT_S if path == "/transition" else 30
     try:
-        with urlopen(req, timeout=TRANSITION_TIMEOUT_S if path == "/transition" else 30) as r:
+        with open_url(req, timeout=timeout) as r:
             return json.load(r)
     except HTTPError as e:
         try:
@@ -85,7 +169,31 @@ def request(method, path, data=None):
             msg = e.reason
         fail(f"HTTP {e.code} on {method} {path}: {msg}")
     except URLError as e:
+        if watch and unreachable(e.reason):
+            print(redact(f"wb: cannot reach {base}: {e.reason}; reporting no work"), file=sys.stderr)
+            return UNREACHABLE
         fail(f"cannot reach {base}: {e.reason}")
+
+
+def watch_summary():
+    """{count, keys} with per-run keys and stall suffixes (WB_ENV_FILE mode)."""
+    reply = request("GET", "/inbox/summary?detail=1", watch=True)
+    if reply is UNREACHABLE:
+        return {"count": 0, "keys": []}
+    try:
+        run, count, keys = reply["run"], reply["count"], []
+        if not (isinstance(run, str) and type(count) is int and isinstance(reply["items"], list)):
+            raise TypeError
+        for item in reply["items"]:
+            key, kind, age = item["id"], item["kind"], item["age_s"]
+            if not (isinstance(key, str) and isinstance(kind, str) and type(age) in (int, float)
+                    and math.isfinite(age)):
+                raise TypeError
+            stalls = 0 if kind in HUMAN_WAIT_KINDS else int(age // STALL_S)
+            keys.append(f"{run}.{key}" + (f".r{stalls}" if stalls >= 1 else ""))
+    except (KeyError, TypeError):
+        fail("unexpected inbox summary reply (no usable run/items; is the server up to date?)")
+    return {"count": count, "keys": keys}
 
 
 def emit(obj):
@@ -260,7 +368,8 @@ def main(argv=None):
     elif args.cmd == "next":
         emit(request("GET", "/next"))
     elif args.cmd == "inbox" and args.watch:
-        print(json.dumps(request("GET", "/inbox/summary"), separators=(",", ":"), sort_keys=True))
+        out = watch_summary() if "WB_ENV_FILE" in os.environ else request("GET", "/inbox/summary")
+        print(json.dumps(out, separators=(",", ":"), sort_keys=True))
     elif args.cmd == "inbox":
         emit(request("GET", "/inbox?work=1" if args.work else "/inbox"))
     elif args.cmd == "show":
@@ -331,4 +440,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:  # WB_ENV_FILE mode: no traceback (read timeout, disconnect, bad reply or URL, ...)
+        if "WB_ENV_FILE" not in os.environ:
+            raise
+        fail(f"{type(e).__name__}: {e}")

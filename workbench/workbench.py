@@ -829,16 +829,26 @@ class Ledger:
             items = [self._item_view(r) for r in rows if not (work_only and r["info"])]
             return {"items": items, "work": sum(not r["info"] for r in rows)}
 
-    def inbox_summary(self, token):
+    def inbox_summary(self, token, detail=False):
         """Sidecar summary: unacked WORK items of the caller's role (no chat), ids as strings, ascending.
-        Allowed for a watch token and for the role token of E, V, runner. count is exact; keys stop at 1000."""
+        Allowed for a watch token and for the role token of E, V, runner. count is exact; keys stop at 1000.
+        detail adds the run id and, per key, the kind and the age in seconds of its event."""
         with self.lock:
             run, role, scopes = self._auth(token, watch_ok=True)
             if "read_inbox_summary" not in scopes:  # exact membership: read_all does not imply it
                 raise WBError(403, f"{role} may not read the inbox summary")
             ids = [str(r["id"]) for r in self.db.execute(
                 "SELECT id FROM inbox WHERE run_id=? AND role=? AND acked=0 AND info=0 ORDER BY id", (run, role))]
-            return {"count": len(ids), "keys": ids[:1000]}
+            out = {"count": len(ids), "keys": ids[:1000]}
+            if detail:
+                now = time.time()
+                out["run"] = run
+                out["items"] = [{"id": str(r["id"]), "kind": r["kind"], "age_s": max(0, now - r["at"])}
+                                for r in self.db.execute(
+                                    "SELECT i.id, i.kind, e.at FROM inbox i JOIN events e ON e.seq=i.event_seq "
+                                    "WHERE i.run_id=? AND i.role=? AND i.acked=0 AND i.info=0 ORDER BY i.id LIMIT 1000",
+                                    (run, role))]
+            return out
 
     def item(self, token, item_id):
         """One of the caller's own inbox items (acked or not) with its role-filtered event and run view."""
@@ -2828,7 +2838,7 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/whoami"): lambda: L.whoami(t),
             ("GET", "/next"): lambda: L.next(t),  # GET with a side effect: acks pending chat items only
             ("GET", "/inbox"): lambda: L.inbox(t, "work=1" in query.split("&")),
-            ("GET", "/inbox/summary"): lambda: L.inbox_summary(t),
+            ("GET", "/inbox/summary"): lambda: L.inbox_summary(t, "detail=1" in query.split("&")),
             ("GET", "/task"): lambda: L.task(t),
             ("GET", "/repo"): lambda: L.repo(t),
             ("GET", "/timeline"): lambda: L.timeline(t),
