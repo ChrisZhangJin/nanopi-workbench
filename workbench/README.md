@@ -311,6 +311,25 @@ A `sync` that fails while changing the target restores it and keeps the backup (
 
 Recovery after SIGKILL or power loss: run `unsync` with the same `--target` and `--backup` (runs still stopped). It also removes leftover `.wb-sync-*.tmp` files and can be repeated. `backup_incomplete` (no backup, or a partial or damaged one) after an interrupted `sync` means the target was not changed; delete the partial backup and sync again. `unsync` writes nothing and reports `local_changes` if any file was edited since the `sync`.
 
+## Handing over to the next round (`handoff_round.py`)
+
+Human-run on the host, once a run is adopted and its next-task draft approved. One command stops the run, lands the adopted patch, archives `fixtures/<task>/TASK.md` as `rounds/R<n>-TASK.md`, installs the draft, fast-forwards the repository, syncs the run directory and writes the next start script. It starts nothing.
+
+```sh
+python3 -B workbench/handoff_round.py run --root <root> --repo DIR --live DIR [--host HOST] [--backup NEWDIR] [--timeout SECONDS] [--again]
+python3 -B workbench/handoff_round.py verify-record --record <runs>/handoff-record.jsonl
+```
+
+`<runs>` is the parent of `<root>`. Everything else comes from the ledger (read-only; exactly one `adopted` run) and `<root>/next-task`. `--live` is the run directory, outside the repository and without `.git`; `--backup` defaults to `<runs>/handoff-backup-<run_id>`. The host is `--host`, else the one in `<root>/pids`, else the one an earlier attempt recorded, else 127.0.0.1.
+
+Steps: S1 checks; S2 `resident_setup.py --stop` (never forced); S3 `land.py apply` and S4 test count, S5 the two task commits, all in a temporary clone; S6 `--ff-only` to the result; S7 `land.py sync`, then the tests in the run directory; S8 `<runs>/next-start-<run_id>.sh`. Tests run through `handoff_count.py`, which requires the number discovered to equal the number run, above zero, and the same in the clone and in the run directory. Their counts are in `<runs>/handoff-logs/<run_id>.log`. **They run adopted code on the host with no added isolation.**
+
+Exit status: 0 done; 1 failed before the fast-forward, repository and run directory unchanged (the run may already be stopped); 2 failed after it: the run directory was restored from the backup and a new commit with the base tree added (history only grows); 3 `rollback_failed`: that recovery failed, and stderr lists the paths and the `unsync` command. The first stderr line starts with the error code. Backups and the record are never deleted.
+
+Run the same command again to resume. Before the fast-forward it starts over; after it (killed, or exit 3 once the cause is fixed) it only finishes S7 and S8, using a new backup `...-2`, `-3`. A run that was recovered is refused unless `--again` is given, which tests and lands the same adoption once more.
+
+The record has one JSON line per step start and end, each with the SHA-256 of the previous line. `verify-record` reports changed lines (`record_broken`, with the line number), but the chain cannot detect an edit to the last line or lines removed from the end. Its `shadow` field says what an automatic ruling would have been (by path class and evidence); it changes nothing.
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
@@ -320,6 +339,8 @@ Recovery after SIGKILL or power loss: run `unsync` with the same `--target` and 
 - `nexttask.py`: offline `select` / `render` / `export` of a sourced next-task draft from a bundle.
 - `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger); the server reuses its export on approval.
 - `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger), and `sync` / `unsync` of HEAD's `workbench/` to a run directory, with backup.
+- `handoff_round.py`: human-run hand-over from an adopted run with an approved draft to a ready start script.
+- `handoff_count.py`: runs the tests for `handoff_round.py` and notes the discovered and run counts.
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.

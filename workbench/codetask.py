@@ -41,7 +41,7 @@ class PolicyError(ValueError):
 PROTECTED_PATHS = tuple("workbench/" + p for p in (
     "workbench.py", "codetask.py", "runner_code.py", "worker.py", "resident_setup.py", "wb", "wb-start.sh",
     "dashboard.html", "nanopi_e.py", "nanopi_pull.py", "nanopi_roles.py", "workflow/", "runner_image/",
-    "fixtures/", "skill/", "testdata/", "tests_ui/"))
+    "fixtures/", "skill/", "testdata/", "tests_ui/", "handoff_round.py", "handoff_count.py"))
 POLICY_KEYS = ("mode", "allow", "regression", "manual_checks")
 
 
