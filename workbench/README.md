@@ -343,6 +343,22 @@ python3 -B resident_loop.py reset --resident DIR                  # after fixing
 
 It never forces, replaces, re-lands or pushes anything. Usage, exit codes and limits: [docs/guides/resident-ev.md](docs/guides/resident-ev.md).
 
+## Congress 旁观（`congress_watch.py`）
+
+只旁观不生效：不改变任何审批、采纳或权限规则，也不向 E、V 提供结果。由人在决定前于宿主机手动运行。
+
+```sh
+python3 -B workbench/congress_watch.py bills [--congress DIR]    # 生效法案（默认 ~/workspace/congress）
+python3 -B workbench/congress_watch.py check --ledger <root>/ledger.sqlite --run <run_id> --record FILE [--congress DIR]
+python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledger.sqlite [--ledger ...]
+```
+
+- `bills`：只列最后一条签署为 approve、文本与签署 sha256 相符且未过期的法案。不运行 `congress.py`，不写 Congress 目录。
+- `check`：只接受 `awaiting_decision` 或 `decision_deferred` 的运行，对每件生效法案的每条条件记“满足、不满足、缺失”及证据 id。只有程序能从账本核实的才算数，没有对应检查一律记缺失。
+- `report`：只读对照旁观结论与人的实际决定。
+- 记录 `FILE` 是独立的只追加 JSONL（权限 600，逐行哈希链），不要与 `handoff-record.jsonl` 共用。哈希链发现不了只改最后一行且格式仍合法的改动。
+- 失败时 stdout 为空，stderr 以错误码开头，退出码 1。
+
 ## Files
 
 - `workbench.py`: server, ledger, inbox, idempotency, scopes, read-only dashboard endpoints.
