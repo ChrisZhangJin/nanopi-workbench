@@ -24,6 +24,8 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
   - starts the scripted runner loop (worker.py runner) in the background
   - ROOT/pids (JSON) records the server URL and the started processes for --stop
   - prints the two TUI launch commands, the trust step, the dashboard URL and the observer token location.
+  - prints a `docker run` command per role that starts its TUI in a container, or why there is none, and writes the
+    mounts to ROOT/container-mounts.json (container_cmd.py; settings WB_CONTAINER_*, see docs/guides/resident-ev.md)
   Token values are never printed.
 Stop:   python3 -B resident_setup.py --stop ROOT [--force]
         Refused (wrapup_pending, nothing signalled) while the run's post-adoption wrap-up is unfinished; --force stops
@@ -38,7 +40,7 @@ Watches in a project's .nanopi/config.toml run only when the project is trusted 
 """
 import argparse, hashlib, ipaddress, json, os, re, secrets, shlex, signal, socket, sqlite3, subprocess, sys, time
 import urllib.parse
-import codetask
+import codetask, container_cmd
 from workbench import EXPERIENCE_WORKFLOWS, WORKFLOWS, WRAPUP_OPEN, call, experience_problem
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -304,11 +306,11 @@ def setup(args):
                 p.kill()
         raise
 
-    def launch(role, model):
+    def launch(role, model, program=args.nanopi_bin):
         cmd = (f"cd {shlex.quote(os.path.join(root, role))} && set -a && . {shlex.quote(os.path.join(root, 'env', role + '.env'))} "
                f"&& set +a && unset {' '.join(SCRUB_NANOPI)} && "
                f'TMPDIR="$({shlex.quote(WB)} tmpdir)" && export TMPDIR && '  # `export X=$(...)` would hide a failure
-               f"{args.nanopi_bin} -a --skill {shlex.quote(SKILL)} -S -C")
+               f"{program} -a --skill {shlex.quote(SKILL)} -S -C")
         return cmd + (f" --model {shlex.quote(model)}" if model else "")
 
     print(f"run {run_id}  root {root}  url {base}" + (f"  workflow {args.workflow}" if args.workflow else ""))
@@ -329,6 +331,9 @@ def setup(args):
         print(f"WARNING: server bound to {args.host}: tokens travel in plaintext HTTP on the LAN; use only on a trusted network.")
     print(f"observer token: {root}/observer.token (mode 600) - paste it into the page")
     print(f"stop:       python3 -B {os.path.abspath(__file__)} --stop {root}")
+    models = {"E": args.model_e, "V": args.model_v}
+    container_cmd.report(root, HERE, base, args.nanopi_bin,
+                         lambda role, program: launch(role, models[role], shlex.quote(program)))
     return 0
 
 

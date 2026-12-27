@@ -29,9 +29,10 @@ Setup creates:
 | `ROOT/env/E.env`, `ROOT/env/V.env` | mode 600: `WB_URL`, `WB_TOKEN` (role), `WB_WATCH_TOKEN`, `PATH` |
 | `ROOT/observer.token` | mode 600: dashboard observer token |
 | `ROOT/E/.nanopi/config.toml`, `ROOT/V/.nanopi/config.toml` | one `[[watch]]` each |
+| `ROOT/container-mounts.json`, `ROOT/container/` | mounts of the container commands; container homes and temp directories (section 3) |
 | `ROOT/runner.log`, `ROOT/pids` | background runner output and process ids for stop |
 
-Setup prints the two launch commands, the trust step and the dashboard URL. It never prints token values.
+Setup prints the two launch commands, the trust step, the dashboard URL and two container commands (section 3). It never prints token values.
 
 ## 2. Launch the two TUIs
 
@@ -85,7 +86,91 @@ notify   = "Workbench has {count} new work item(s); run `wb next`."
 
 The run is created with `human_gate=v_relay`. At `awaiting_decision` V summarizes the candidate in Chinese, asks 采纳 or 驳回 (with a reason) and ends its turn; answer in that TUI. V records it as relayed by V (the server cannot verify who typed it). The watch notifies once per item id, so a pending decision does not wake V again; after a restart, `/new` or `/resume` it is noticed again.
 
-## 3. Dashboard
+## 3. Run the TUIs in containers
+
+Setup and `wb-start.sh` also print, for each role, a `docker run` command that starts the same TUI in a container.
+Nothing starts it for you: paste it into a terminal instead of the launch command of section 2.
+
+```text
+container E (docker run):
+  docker run --rm -it --pull never --user UID:GID --cap-drop ALL ... IMAGE bash -c '...'
+container V: not generated: REASON
+```
+
+The second form means that the command was refused. The start still succeeds and the commands of section 2 still work.
+
+### Settings
+
+Environment variables, read at setup. Empty means unset; a relative path is relative to the directory of the call.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WB_CONTAINER_IMAGE` | `claude_sandbox:3.2-rc-rust` | local image; never pulled |
+| `WB_CONTAINER_NANOPI` | `--nanopi-bin` (`nanopi`) looked up on `PATH` | nanopi program, mounted read-only at the same path |
+| `WB_CONTAINER_ACCOUNTS` | `~/.nanopi` | directory with `accounts.toml` and optionally `accounts/`, mounted read-only |
+| `WB_CONTAINER_DOCKER_SOCK` | `/var/run/docker.sock` | docker socket, mounted for V only |
+| `WB_CONTAINER_CONFIG_E` | none | copied to E's container home as `.nanopi/config.toml` |
+| `WB_CONTAINER_CONFIG_V` | none | copied to V's container home as `.nanopi/config.toml` |
+| `WB_CONTAINER_MCP_V` | none | copied to V's container home as `.nanopi/mcp.json` |
+
+`~/.nanopi` is that of the user who runs setup. A missing nanopi program, accounts directory or `accounts.toml`
+refuses both roles, and so does starting as root.
+
+### What is mounted
+
+`ROOT/container-mounts.json` lists the exact mounts of both commands (`roles.E`, `roles.V`: `generated`, `reason`,
+`image`, `network`, `user`, `mounts`).
+
+- Writable: `ROOT/<role>`, `ROOT/container/<role>/home` (at `/home/nanopi`) and `ROOT/container/<role>/tmp` (E: at
+  `/tmp`; V: at its own path, with `WB_TMP_ROOT` set to it). V also gets the docker socket if it exists; if not, V's
+  command is printed without it and with a warning.
+- Read-only: the role's own env file, `workbench/`, the nanopi program and the account files.
+- Masked by an empty read-only tmpfs: `workbench/.nanopi` for both (created empty if missing; both roles are refused if
+  it is a file or a symlink), and for E every `fixtures/*/acceptance/private` that exists at setup. Start again after
+  adding a fixture.
+
+In the container V's `wb leakcheck` scans V's own temp root, not `ROOT/container/E/tmp`.
+
+### When E is refused
+
+All symlinks are resolved first. E is refused if one of its mount sources equals, contains or lies in `ROOT/V`,
+`ROOT/container/V`, `ROOT/ledger.sqlite`, `ROOT/env/V.env`, `ROOT/observer.token`, the host's `/tmp` or the docker
+socket, or if it equals or contains the parent directory of `workbench/`. A source other than `workbench/` itself may
+not lead to a masked directory either. So a `ROOT` below `/tmp` or inside `workbench/` gives no E command; V is
+still generated. `WB_CONTAINER_CONFIG_E` may not lead to V's directories, the ledger, V's env file, the observer token
+or the docker socket.
+
+### Config files
+
+`WB_CONTAINER_CONFIG_E`, `WB_CONTAINER_CONFIG_V` and `WB_CONTAINER_MCP_V` are copied (mode 600) into the role's
+container home, not mounted. An entry that already exists there, even a dangling symlink, is kept. A given file that
+cannot be read refuses that role only. Without a config file the command is generated with a warning.
+
+### Network and docker rights
+
+- **V always uses the host network**: a browser service on the LAN must open test pages that V starts. The risks:
+  V reaches the host's loopback services, and ports V listens on at non-loopback addresses are exposed to the LAN.
+- **E** uses the host network, with a warning, only when the server URL is a loopback address; E then reaches the
+  host's loopback services too. With a LAN address (`WB_HOST`) E uses docker's bridge network.
+- **V still has docker rights.** With the socket V can start any container and so read and change anything on the
+  host. The container keeps V's mistakes in one place; it does not confine V.
+
+### Manual check before merging
+
+The tests only inspect the printed commands. Before merging a change to them, a human does this manual check with real
+containers, on a run whose `ROOT` is outside `/tmp`:
+
+1. Start a run, compare both commands with `ROOT/container-mounts.json`, and start both containers.
+2. In both TUIs: nanopi starts with its account, `wb whoami` names the right role, and the watch polls (`/watch`).
+3. In E's container, `ls` shows no `ROOT/V`, `ROOT/container`, `ROOT/ledger.sqlite` or `ROOT/observer.token`, and
+   `ROOT/env` holds only `E.env`.
+4. In E's container there is no `/var/run/docker.sock`, and `/tmp` does not show the host's files.
+5. In E's container every `workbench/fixtures/*/acceptance/private` and `workbench/.nanopi` is empty, and writing
+   below `workbench/` fails.
+6. In V's container `docker version` reaches the daemon, and a page V serves opens in the browser service.
+7. Quit both TUIs, run the stop command and confirm that the containers are gone (`docker ps`).
+
+## 4. Dashboard
 
 Open the URL printed by setup (`http://127.0.0.1:PORT/ui`) and paste the contents of `ROOT/observer.token`
 into the page. The token is kept in `sessionStorage` for the tab and never placed in the URL. The page is
@@ -95,7 +180,7 @@ read-only; private/holdout content stays hidden unless you tick "reveal private"
 cat ROOT/observer.token     # view it locally; do not paste it into logs or commits
 ```
 
-## 4. Stop
+## 5. Stop
 
 ```sh
 python3 -B REPO/workbench/resident_setup.py --stop ROOT
@@ -105,25 +190,27 @@ This stops the runner loop and, if setup started it, the server. It only signals
 command line matches, then removes `ROOT/pids`. Run data stays in `ROOT`. Quit the two TUIs with their
 normal exit.
 
-## 5. Known weak-isolation caveats
+## 6. Known weak-isolation caveats
 
 - **Watch token visibility.** `WB_WATCH_TOKEN` is in the env of the nanopi process, so the model's `bash`
   tool can read it. The watch token can only read the inbox summary (count and keys), so the exposure is
   low risk, but it is not secret from the model.
-- **Same-UID isolation.** E, V, the runner and the server run as the same OS user. E's shell can read
+- **Same-UID isolation.** This applies to the launch commands of section 2; for the container commands see
+  section 3. E, V, the runner and the server run as the same OS user. E's shell can read
   `ROOT/ledger.sqlite`, `ROOT/env/V.env` and other roles' files. Tokens are demo credentials, not
   production auth. The role separation is a protocol convention, not a security boundary.
 - **Runner trust.** The runner loop is trusted code. It uses docker for candidate tests, and docker-group
   access is root-equivalent.
-- **Loopback only.** The server binds to 127.0.0.1 and has no TLS.
+- **No TLS.** The server binds to 127.0.0.1 by default. With `--host` / `WB_HOST` set to a LAN address, tokens cross
+  the LAN in plain HTTP.
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 - `ignored 1 project [[watch]]`: project not trusted; launch with `-a` or answer the trust prompt.
 - Watch in backoff or paused: run `/watch` in the TUI; check `wb inbox --watch` by hand with the env loaded.
 - No work moving: `tail ROOT/runner.log` and `ROOT/server.log`.
 
-## 7. Round after round (`resident_loop.py`)
+## 8. Round after round (`resident_loop.py`)
 
 `resident_loop.py` keeps one E TUI and one V TUI open across rounds. Run it from the **LIVE copy** of
 `workbench/`: `run.sh` and the watch use the `wb` beside `resident_loop.py`, and the handoff is run by the

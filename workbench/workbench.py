@@ -1424,6 +1424,11 @@ class Ledger:
         try:
             if target == "acceptance_frozen":
                 pub, priv = codetask.normalize_acceptance(payload)
+                if row["workflow"] is not None:  # V's public plan, shown to E and the observer
+                    markers = _holdout_markers(pub, priv, ())
+                    for name in ("strategy", "criteria"):
+                        if _has_marker(payload["plan"][name], markers):
+                            raise WBError(400, f"holdout_refused: plan.{name} names or copies holdout content")
                 # freeze-time discovery on the BASE repo: every suite must import and collect >0 tests
                 disc = precomputed if precomputed is not None else runner_code.discover(
                     spec["files"], pub["files"], priv["files"],
@@ -1488,6 +1493,8 @@ class Ledger:
                     s = payload.get("summary")
                     if not isinstance(s, str) or not s.strip() or len(s.encode()) > 2048:
                         raise WBError(400, "workflow verdict needs a public summary string (<=2048 bytes)")
+                    if _has_marker(s, self._run_markers(run)):
+                        raise WBError(400, "holdout_refused: summary names or copies holdout content")
                     for_e["summary"] = s
                 return {**payload, "for_e": for_e}, public, private
         except PatchError as e:

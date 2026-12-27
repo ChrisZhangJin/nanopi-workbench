@@ -34,6 +34,15 @@ usage() {
   WB_EXPERIENCE         带入新运行的经验交接包（handoff.py export 的输出；可选，需 flywheel-v2 或 v3）
   WB_EXPERIENCE_SHA256  你审阅过的交接包文件的 SHA-256（须与 WB_EXPERIENCE 同时给出）
 
+容器启动命令（只打印 docker run，不执行；空值视为未设，相对路径以当前目录为准）:
+  WB_CONTAINER_IMAGE        镜像（默认 claude_sandbox:3.2-rc-rust，不会拉取）
+  WB_CONTAINER_NANOPI       nanopi 程序（默认在 PATH 中查找 nanopi）
+  WB_CONTAINER_ACCOUNTS     含 accounts.toml（及可选 accounts/）的目录（默认 ~/.nanopi）
+  WB_CONTAINER_DOCKER_SOCK  docker 套接字，只挂载给 V（默认 /var/run/docker.sock）
+  WB_CONTAINER_CONFIG_E     复制到 E 容器主目录的 config.toml（无默认值）
+  WB_CONTAINER_CONFIG_V     复制到 V 容器主目录的 config.toml（无默认值）
+  WB_CONTAINER_MCP_V        复制到 V 容器主目录的 mcp.json（无默认值）
+
 任务名须匹配 ^[a-z0-9][a-z0-9_-]{0,63}$
 EOF
 }
@@ -60,6 +69,20 @@ active_root() {
   shopt -u nullglob
   (( ${#found[@]} > 0 )) || return 1
   printf '%s\n' "${found[@]}" | sort | tail -n 1
+}
+
+# 容器设置中的相对路径以调用目录为准（启动时会切换目录）；空值视为未设
+absolute_container_settings() {
+  local var value
+  for var in WB_CONTAINER_{ACCOUNTS,DOCKER_SOCK,CONFIG_E,CONFIG_V,MCP_V}; do
+    value="${!var:-}"
+    if [[ -n "$value" && "$value" != /* ]]; then export "$var=$PWD/$value"; fi
+  done
+  value="${WB_CONTAINER_NANOPI:-nanopi}"
+  # 不含 / 的名称在 PATH 中查找；PATH 里可能有相对目录
+  if [[ "$value" != */* ]]; then value="$(type -P -- "$value")" || return 0; fi
+  [[ "$value" == /* ]] || value="$PWD/$value"
+  export WB_CONTAINER_NANOPI="$value"
 }
 
 do_start() {
@@ -143,6 +166,7 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   fi
   if [[ -n "${WB_EXPERIENCE_SHA256:-}" ]]; then args+=(--import-sha256 "$WB_EXPERIENCE_SHA256"); fi
 
+  absolute_container_settings
   local out=""
   if ! out="$(cd "$SCRIPT_DIR" && python3 -B "$SETUP" "${args[@]}" 2>&1)"; then
     echo "$out" >&2
@@ -166,6 +190,7 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   echo "终端 2 (V): $root/V/run.sh"
   echo "Dashboard: $dash"
   echo "观察者 token: 运行 cat $root/observer.token 获取（脚本不打印 token 值）"
+  awk '/^container [EV] \(docker run\):$/ {print; getline; print} /^container [EV]: not generated: / {print}' <<<"$out"
   grep '^WARNING' <<<"$out" || true
   echo "停止: ./wb-start.sh stop $name"
 }

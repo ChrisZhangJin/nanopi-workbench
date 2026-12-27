@@ -1,6 +1,6 @@
 # Dual-flywheel localhost POC (pull-inbox)
 
-Python 3.12 stdlib only; no model credentials, no third-party packages. Containers only for the code-task runner (`python:3.11-slim`, already local, never pulled). The server binds to loopback only.
+Python 3.12 stdlib only; no model credentials, no third-party packages. The workbench itself starts containers only for the code-task runner (`python:3.11-slim`, already local, never pulled). The server binds to loopback unless you give it another host.
 
 Agents are clients that **pull**. The workbench never launches or pushes to agents. Each run has one token per role (E, V, runner, human) carrying scopes; the server derives the role from the token. Each role has an inbox: an accepted transition writes the next role's item in the same SQLite commit. Items are redelivered until acked. See [docs/design/pull-inbox-poc.md](docs/design/pull-inbox-poc.md) for the full design and deferred items.
 
@@ -61,7 +61,7 @@ Flow (same `RULES` and inbox routing as the toy run):
 
 **Human decision relayed by V (opt-in).** `POST /runs` with `"human_gate":"v_relay"` (code runs; `resident_setup.py` sets it). This deliberately replaces the earlier "no agent token may adopt" rule for such runs: **the server cannot verify the human**, so each record carries `relayed_by: "V"`, `human_verified: false` and a label. When the run reaches `awaiting_decision` (pass, or cap used up), V gets a work item; it shows the human a Chinese summary in its TUI, waits, then submits `human_decision` `{decision: adopt|reject, reason, human_reply, candidate_sha256}`. `adopt` needs a last verdict of `pass` and ends in `adopted` (nothing is applied or merged). `reject` needs a reason: under the cap the state is `decision_rejected` and E retries with that reason (the verbatim reply is not forwarded to E); otherwise `rejected`. The decision item cannot be acked without a decision; restarting V's session presents it again. Scripted clients never answer it.
 
-**Public plan summaries:** V may include `"plan":{"strategy":"...","criteria":"..."}` in acceptance, and E may pass `--approach "..."` to `wb submit-patch`. Each nonempty field is limited to 2048 UTF-8 bytes. These are intentional public summaries, not private tests or reasoning; the pass rule remains unchanged.
+**Public plan summaries:** V may include `"plan":{"strategy":"...","criteria":"..."}` in acceptance, and E may pass `--approach "..."` to `wb submit-patch`. Each nonempty field is limited to 2048 UTF-8 bytes. These are intentional public summaries, not private tests or reasoning; the pass rule remains unchanged. In workflow runs the server refuses (400, `holdout_refused`) an acceptance whose `plan.strategy` or `plan.criteria`, or a verdict whose `summary`, copies a holdout name, code line or hash; it catches copies, not paraphrases, and does not check the public test bodies.
 
 What E sees (timeline, `/next`, `wb show ID`): `evidence_ready` = `{status, reason?, candidate_sha256, attempt, isolation, suites:{public:{...full public fields...}, holdout:{passed, run, failed}}}`. On `verdict_fail` E gets the public-safe feedback `for_e` = `{evidence_seq, status, reason, candidate_sha256, attempt, suites:{public:{exit_code, run, failures, errors, output_tail}, holdout:{passed, run, failed}}}`; V's free-text `reasons` and any holdout name, output or hash are never forwarded. V, runner and human see everything.
 
@@ -86,7 +86,7 @@ Instead of `repo/`, `fixture.json` may name a local git repo as the base:
 
 `docker run --rm --pull never --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --cpus 1 --memory 256m --memory-swap 256m --pids-limit 64 --ulimit nofile=256:256 -v <repo>:/work/repo:ro -v <tests>:/work/tests:ro python:3.11-slim python -m unittest discover -s /work/tests -t /work/tests`, one container per suite, 60 s host-side timeout (the client is killed, then the container is force-removed with `docker rm -f` within a 20 s cleanup limit; exit 124). Public and holdout tests are separate temp dirs; the evidence store is never mounted. If the daemon or the local image is unavailable the runner posts `status: inconclusive` and runs nothing; candidate code never runs on the host (patching is `git apply`, a file rewrite).
 
-**Not isolated yet:** E, V, runner and the server are same-UID host processes (E's shell could read the SQLite DB, the fixture's holdout files on disk, or other roles' tokens if it finds them); the runner trusts the docker daemon (docker-group access is root-equivalent) and the image; agents share the host network and loopback server; the holdout `sha256` is public by design (commitment, not secrecy).
+**Not isolated with the plain launch commands** (`run.sh`; for the printed `docker run` commands see [E and V in containers](#e-and-v-in-containers)): E, V, runner and the server are same-UID host processes (E's shell could read the SQLite DB, the fixture's holdout files on disk, or other roles' tokens if it finds them); the runner trusts the docker daemon (docker-group access is root-equivalent) and the image; agents share the host network and loopback server; the holdout `sha256` is public by design (commitment, not secrecy).
 
 ## Temp dir, leak check, stage timing (flywheel-v3)
 
@@ -388,6 +388,7 @@ python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledg
 - `resident_loop.py`: human-run `init` / `run` / `reset` that hands an approved run over, starts the next one and switches the resident TUIs to it.
 - `envfile.py`: reads the `KEY=VALUE` env files used by `wb` and `resident_loop.py`; parsed, never executed.
 - `handoff_count.py`: runs the tests for `handoff_round.py` and notes the discovered and run counts.
+- `container_cmd.py`: builds the `docker run` commands for the E and V TUIs and `container-mounts.json`; starts nothing.
 - `worker.py`: scripted V/E/runner pull clients (use only `wb`).
 - `demo.py`: pull-only demo harness.
 - `skill/workbench/SKILL.md`: agent skill for the inbox -> handle -> submit -> ack loop.
@@ -400,11 +401,11 @@ python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledg
 
 ## Limitations
 
-- Same-UID process isolation only. Tokens are demo credentials, not production auth; the database file is readable by the same user.
+- Same-UID process isolation only, unless you start the TUIs with the printed container commands. Tokens are demo credentials, not production auth; the database file is readable by the same user.
 - No leases: a client may handle an item twice if it crashes between submit and ack (at-least-once). Deferred.
 - No crash recovery for in-flight client processes. Durability is SQLite commits: a test kills the server process and restarts it on the same DB file; inbox, acks and timeline survive.
-- No tenant isolation. Holdout protection is a server-side view filter plus a container boundary for candidate code; agents themselves are not sandboxed (see Code tasks).
-- Loopback only; no HTTPS.
+- No tenant isolation. Holdout protection is a server-side view filter plus a container boundary for candidate code; agents themselves are not sandboxed unless started with the container commands, and there V still has docker rights.
+- Loopback by default (`WB_HOST` / `--host` for the LAN); no HTTPS.
 - The "artifacts" are the payloads of typed transitions (`acceptance_frozen`, `candidate_ready`, `evidence_ready`, `verdict`). There is no separate artifact endpoint.
 
 ## One-command resident E/V start (`wb-start.sh`)
@@ -420,3 +421,25 @@ cat <root>/observer.token        # dashboard token (never printed by the script)
 ```
 
 Env: `WB_HOST` (default 127.0.0.1; for LAN access set it to this machine's LAN address), `WB_RUNS_DIR` (default `workbench-runs` next to the repository), `WB_MODEL_E`, `WB_MODEL_V`. A run root that already has a `pids` file is refused; a stopped old root gets a new timestamped directory. `WB_EXPERIENCE` and `WB_EXPERIENCE_SHA256` are forwarded for an experience import (see above). Thin wrapper over `resident_setup.py`.
+
+### E and V in containers
+
+After a start, `wb-start.sh` and `resident_setup.py` also print one `docker run` command for E and one for V. Paste each into its own terminal instead of running `run.sh`. The scripts never start these containers themselves. The mounts of both commands are listed in `<root>/container-mounts.json`. A role whose command would be unsafe or cannot be built gets `container R: not generated: REASON`; the run itself and `run.sh` are not affected.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `WB_CONTAINER_IMAGE` | `claude_sandbox:3.2-rc-rust` | local image; never pulled |
+| `WB_CONTAINER_NANOPI` | `--nanopi-bin` (`nanopi`) looked up on `PATH` | nanopi program, mounted read-only at the same path |
+| `WB_CONTAINER_ACCOUNTS` | `~/.nanopi` | directory with `accounts.toml` and optionally `accounts/`, mounted read-only |
+| `WB_CONTAINER_DOCKER_SOCK` | `/var/run/docker.sock` | docker socket, mounted for V only |
+| `WB_CONTAINER_CONFIG_E` | none | copied to E's container home as `.nanopi/config.toml` |
+| `WB_CONTAINER_CONFIG_V` | none | copied to V's container home as `.nanopi/config.toml` |
+| `WB_CONTAINER_MCP_V` | none | copied to V's container home as `.nanopi/mcp.json` |
+
+Empty means unset; a relative path is relative to the directory of the call.
+
+- **E** does not get V's directory, the ledger, V's env file, the observer token or the docker socket, and `fixtures/*/acceptance/private` is masked. E is refused when a mount would expose one of these, for example with a run directory below `/tmp` or inside `workbench/`.
+- **V still has docker rights** through the mounted socket, and can reach the whole host through them. V's container is not a security boundary.
+- **V uses the host network**, because a browser service on the LAN must open test pages that V starts. Risks: V reaches the host's loopback services, and ports V listens on at non-loopback addresses are exposed to the LAN. E uses the host network only while the server is on loopback (with a warning), otherwise docker's bridge.
+
+Before you merge a change to this feature, do the manual check with real containers in [docs/guides/resident-ev.md](docs/guides/resident-ev.md#3-run-the-tuis-in-containers), which also has the refusal rules and config copying.
