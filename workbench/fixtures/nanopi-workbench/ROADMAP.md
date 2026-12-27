@@ -232,17 +232,25 @@
 
 **遗留**：`envfile.py` 与 `resident_loop.py` 的公开测试只存在于该运行的验收中，尚未纳入仓库。
 
-### R18 缩短验收冻结时间（当前轮）
+### R18 缩短验收冻结时间（已完成）
 
 **目标**：缩短验收冻结时间：wb tmpdir、wb leakcheck、mutation_check.py、阶段计时。
 
+**结果**：运行 `e23ca8968e82` 第 1 次尝试被采纳（2026-12-27），公开测试 26 项、留出测试 62 项全部通过。新增 `wb tmpdir`、`wb leakcheck`、`mutation_check.py`、阶段记录与 `timing.py`。
+
+**遗留**：审查发现 `wb leakcheck` 的三处缺口（目录名、符号链接名、命名管道），将在 R19 修复。上述工具尚未在真实的 E/V 会话中使用。
+
+### R19 修复 leakcheck 缺口，看板展示 Congress 观察结果（当前轮）
+
+**目标**：修复 R18 审查发现的三处 leakcheck 缺口；在看板中只读展示 Congress 观察结果。
+
 **状态**：任务已批准，尚未开始。
 
-### R19 看板展示 Congress 观察结果（计划中）
+### R20 E、V 真正隔离（计划中）
 
-**目标**：在看板中展示 Congress 观察结果。
+**目标**：E 和 V 分别在独立容器中运行，各有自己的 `/tmp`；E 接触不到 V 的文件、账本和 docker。
 
-**状态**：计划中，尚未排期。
+**状态**：计划中。首个 compose 项目正在仓库之外的 `/opt/compose_service/nanopi_sandbox` 准备。
 
 ## 待办：R3 使用体验遗留（未排期）
 
