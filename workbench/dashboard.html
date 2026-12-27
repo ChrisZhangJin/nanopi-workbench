@@ -195,8 +195,8 @@ pre.code { counter-reset:ln; margin:0; padding:6px 0; white-space:pre; overflow:
 .hl-add { color:#7ee2a0; }
 .hl-del { color:#ff9da0; }
 .copybuf { position:fixed; top:0; left:0; width:1px; height:1px; opacity:0; }
-#app, #detail, [role=tabpanel], #attempts section, #board-shared > div, #board-audit { min-width:0; max-width:100%; }
-header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #board-shared, #board-audit { overflow-wrap:anywhere; }
+#app, #detail, [role=tabpanel], #attempts section, #board-shared > div, #board-audit, #board-congress { min-width:0; max-width:100%; }
+header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #board-shared, #board-audit, #board-congress { overflow-wrap:anywhere; }
 #board-states td, #board-states th, #board-shared td, #board-shared th { overflow-wrap:normal; }
 #board-states table, #board-shared table { min-width:560px; }
 #runsel { max-width:100%; min-width:0; }
@@ -259,6 +259,7 @@ header, #status, #flow, #attempts, #acceptance, #board-nodes, #board-states, #bo
         <div id="lanes"></div>
         <h2>每轮记录</h2><div id="attempts"></div>
         <h2>采纳审计</h2><div id="board-audit"></div>
+        <h2>Congress 旁观</h2><p class="dim">仅旁观，不影响决定</p><div id="board-congress"></div>
         <h2>共享区</h2><div id="board-shared"></div>
       </div>
       <div role="tabpanel" id="panel-events" aria-labelledby="tab-events" tabindex="0" class="hidden">
@@ -1642,6 +1643,32 @@ function renderAudit(d) {
   });
 }
 
+// ---- Congress observation (/congress): what the human's congress_watch.py check recorded; display only
+function renderCongress(d) {
+  const root = $('board-congress'), bills = d.bills || [];
+  redraw(root, 'congress', JSON.stringify(d), () => {
+    root.appendChild(dEl('p', d.message));
+    if (d.error) root.appendChild(dEl('p', d.error.code + '：' + d.error.message, 'mono'));
+    if (bills.length) {
+      root.appendChild(dEl('h4', '生效法案'));
+      root.appendChild(dTable(['法案', '版本', '标题', '到期', 'sha256'],
+        bills.map(b => [b.bill, b.version, b.title, b.expires == null ? '不设' : b.expires, b.sha256])));
+    } else if (d.status === 'ok') root.appendChild(dEl('p', '没有生效法案', 'dim'));
+    for (const c of d.candidates || []) {
+      root.appendChild(dEl('h4', '候选 ' + c.candidate_sha256));
+      root.appendChild(dList(['旁观结论：' + c.conclusion, '人的决定：' + (c.decision == null ? '尚未决定' : c.decision),
+        '对照：' + c.outcome]));
+      const rows = (c.bills || []).flatMap(b => {
+        const name = b.bill + ' · 版本 ' + b.version, results = b.results || [];
+        return results.length ? results.map(x => [name, x.n, x.result, x.reason, (x.evidence || []).join('、') || null])
+          : [[name, null, null, null, null]];
+      });
+      root.appendChild(rows.length ? dTable(['法案', '条件', '结果', '理由', '证据'], rows)
+        : dEl('p', '该次旁观没有法案', 'dim'));
+    }
+  });
+}
+
 function renderDetail(d) {
   renderWorkflow(d);
   renderTimeline(d);
@@ -1663,7 +1690,7 @@ function clearPrivate() {
   flowRing = null; detailKey = ''; boardData = null; sharedData = null; contentItems = null; contentById.clear(); drawnSig.clear();
   // Leaf render targets only. Never list a wrapper (#detail, #app): clearing it deletes the static render targets for good.
   for (const id of ['status', 'task', 'flow', 'acceptance', 'attempts', 'lanes', 'timeline', 'chat',
-    'board-tasks', 'board-nodes', 'board-states', 'board-shared', 'board-audit']) {
+    'board-tasks', 'board-nodes', 'board-states', 'board-shared', 'board-audit', 'board-congress']) {
     const el = $(id);
     if (!el) { console.error('clearPrivate: render target #' + id + ' is missing from the markup'); continue; }
     el.textContent = '';
@@ -1676,12 +1703,13 @@ function clearPrivate() {
 function load(path, render) {
   const gen = viewGen, want = sel, asked = reveal;
   const stale = () => gen !== viewGen || want !== sel || asked !== reveal;
-  api(path).then(d => { if (!stale()) render(d); }).catch(err => {
+  return api(path).then(d => { if (!stale()) render(d); }).catch(err => {
     if (stale()) return;
     const m = String(err.message || err);
     if (m.includes('no such run')) shown($('notfound'), true); else toast(m);
   });
 }
+let congressPending = null;  // the view whose /congress request is still open: the server may hold it on the record's lock
 function pollOnce() {
   shown($('notfound'), false);
   if (!sel) return;
@@ -1697,6 +1725,11 @@ function pollOnce() {
   load(base + '/board', renderBoard);
   load(base + '/shared' + q, renderShared);
   load(base + '/audit' + q, renderAudit);
+  const view = JSON.stringify([viewGen, sel, reveal]);
+  if (congressPending !== view) {
+    congressPending = view;
+    load(base + '/congress', renderCongress).finally(() => { if (congressPending === view) congressPending = null; });
+  }
   load(base + '/content' + q, d => {
     contentItems = d.items || [];
     contentById.clear();

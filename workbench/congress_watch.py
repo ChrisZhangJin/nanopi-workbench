@@ -8,6 +8,7 @@ Usage: python3 -B congress_watch.py bills [--congress DIR]
 
 Run by the human on the host. The Congress directory and the ledgers are only read (the ledger never through Ledger,
 which migrates tables); congress.py is never run. Only `check` writes, and only by appending to its own record.
+The server also reads through this module: run_view serves GET /ui/runs/<id>/congress, and never runs `check`.
 The formats are settled in the docstring of the public acceptance of this module. On failure stdout is empty, stderr
 starts with an error code and the exit status is 1.
 """
@@ -290,6 +291,21 @@ def parse_record(data):
     return rows
 
 
+def read_record(path):
+    """The rows of an existing record, read under a shared lock."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise WatchError("record_broken", f"{path} is not a regular file")
+            fcntl.flock(f, fcntl.LOCK_SH)  # never half a line of a running check
+            data = f.read()
+    except FileNotFoundError:
+        raise WatchError("source_not_found", f"no record file {path}")
+    except OSError as e:
+        raise WatchError("record_broken", f"cannot read {path} ({type(e).__name__})")
+    return parse_record(data)
+
+
 def read_all(fd):
     chunks = []
     while chunk := os.read(fd, 1 << 16):
@@ -353,9 +369,12 @@ def append_record(path, run_id, candidate_sha, bills):
 
 # ---- commands
 
+def public_bills(directory):
+    return [{k: b[k] for k in ("bill", "version", "title", "sha256", "expires")} for b in effective_bills(directory)]
+
+
 def cmd_bills(args):
-    return "".join(json_line({k: b[k] for k in ("bill", "version", "title", "sha256", "expires")})
-                   for b in effective_bills(args.congress))
+    return "".join(map(json_line, public_bills(args.congress)))
 
 
 def cmd_check(args):
@@ -391,34 +410,61 @@ def human_decision(ledgers, run_id, candidate_sha):
     raise WatchError("source_not_found", f"run {run_id} or its recorded candidate is in none of the ledgers")
 
 
+def conclude(bills, decision):
+    """(conclusion, outcome) of one row's bills beside the human's decision."""
+    complete = bool(bills) and all(b["results"] and all(r["result"] == MET for r in b["results"]) for b in bills)
+    outcome = ("尚未决定" if decision is None else "由人决定" if not complete
+               else "一致" if decision == "采纳" else "不一致")
+    return "条件齐备" if complete else "应交用户", outcome
+
+
 def cmd_report(args):
-    try:
-        with os.fdopen(os.open(args.record, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                raise WatchError("record_broken", f"{args.record} is not a regular file")
-            fcntl.flock(f, fcntl.LOCK_SH)  # never half a line of a running check
-            data = f.read()
-    except FileNotFoundError:
-        raise WatchError("source_not_found", f"no record file {args.record}")
-    except OSError as e:
-        raise WatchError("record_broken", f"cannot read {args.record} ({type(e).__name__})")
-    rows = parse_record(data)
+    rows = read_record(args.record)
     for path in args.ledger:
         with open_ledger(path):
             pass
     latest = {(r["run"], r["candidate_sha256"]): r["bills"] for r in rows}  # keeps first-appearance order
     out, counts = [], dict.fromkeys(OUTCOMES, 0)
     for (run_id, candidate_sha), bills in latest.items():
-        complete = bool(bills) and all(b["results"] and all(r["result"] == MET for r in b["results"])
-                                       for b in bills)
         decision = human_decision(args.ledger, run_id, candidate_sha)
-        outcome = ("尚未决定" if decision is None else "由人决定" if not complete
-                   else "一致" if decision == "采纳" else "不一致")
+        conclusion, outcome = conclude(bills, decision)
         counts[outcome] += 1
-        out.append(json_line({"run": run_id, "candidate_sha256": candidate_sha,
-                              "conclusion": "条件齐备" if complete else "应交用户",
+        out.append(json_line({"run": run_id, "candidate_sha256": candidate_sha, "conclusion": conclusion,
                               "decision": decision, "outcome": outcome}))
     return "".join(out) + json_line({"counts": counts})
+
+
+# ---- server (read only)
+
+def run_view(congress, record, ledger, run_id):
+    """What the record says about one run, for the dashboard. A failure is a status, never a partial result."""
+    def view(status, message, error=None, bills=(), candidates=()):
+        return {"run_id": run_id, "observe_only": True, "status": status, "message": message,
+                "error": error and {"code": error.code, "message": visible(str(error))},
+                "bills": list(bills), "candidates": list(candidates)}
+
+    if not (congress and record):
+        return view("disabled", "国会旁观未启用")
+    try:
+        bills = public_bills(congress)  # before the record: a failure of Congress comes first
+        try:
+            rows = read_record(record)
+        except WatchError as e:
+            if e.code != "source_not_found":
+                raise
+            return view("no_record", "没有记录文件，尚无旁观结果", e)
+        latest = {r["candidate_sha256"]: r["bills"] for r in rows if r["run"] == run_id}  # first-appearance order
+        candidates = []
+        for candidate_sha, judged in latest.items():
+            decision = human_decision([ledger], run_id, candidate_sha)
+            conclusion, outcome = conclude(judged, decision)
+            candidates.append({"candidate_sha256": candidate_sha, "conclusion": conclusion, "decision": decision,
+                               "outcome": outcome, "bills": judged})
+    except WatchError as e:
+        return view("error", f"旁观读取失败（{e.code}），不给出任何结果", e)
+    if not candidates:
+        return view("not_observed", "本 run 尚未旁观", bills=bills)
+    return view("ok", "仅旁观：以下内容不批准、不采纳，也不改变任何权限", bills=bills, candidates=candidates)
 
 
 def main(argv=None):

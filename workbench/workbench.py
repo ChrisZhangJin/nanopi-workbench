@@ -8,6 +8,7 @@ import contextlib, hashlib, hmac, json, os, re, shlex, sqlite3, sys, threading, 
 from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
+import congress_watch
 import render
 import runner_code
 from codetask import PROTECTED_PATHS, PatchError, PolicyError
@@ -2834,6 +2835,13 @@ class Ledger:
             return {"run_id": run_id, "reveal": bool(reveal), "policy": policy, "evaluation": evaluation,
                     "actions": actions}
 
+    def dashboard_congress(self, token, run_id, congress, record):
+        """GET /ui/runs/<id>/congress: what congress_watch.py recorded about this run. Read-only."""
+        with self.lock:
+            self._viewed_row(token, run_id)
+        # reads files and may wait for the record's lock: outside the ledger lock
+        return congress_watch.run_view(congress, record, self.path, run_id)
+
     def dashboard_content(self, token, run_id, reveal):
         """GET /ui/runs/<id>/content?reveal=1. Filtered first (the two dashboard views), rendered afterwards."""
         with self.lock:
@@ -2854,6 +2862,7 @@ class Ledger:
 class Handler(BaseHTTPRequestHandler):
     ledger = None
     admin_token = ""
+    congress = ("", "")  # Congress directory and record file; both are needed, set by serve()
 
     def log_message(self, *_):
         pass
@@ -2938,13 +2947,14 @@ class Handler(BaseHTTPRequestHandler):
             run_id = path[len("/ui/runs/"):]
             reveal = "reveal=1" in query.split("&")
             fn = lambda: L.dashboard_detail(t, run_id, reveal)
-            part = re.fullmatch(r"([^/]*)/(board|shared|content|audit)", run_id)
+            part = re.fullmatch(r"([^/]*)/(board|shared|content|audit|congress)", run_id)
             if part:
                 rid, view = part.groups()
                 fn = {"board": lambda: L.dashboard_board(t, rid),
                       "shared": lambda: L.dashboard_shared(t, rid, reveal),
                       "content": lambda: L.dashboard_content(t, rid, reveal),
-                      "audit": lambda: L.dashboard_audit(t, rid, reveal)}[view]
+                      "audit": lambda: L.dashboard_audit(t, rid, reveal),
+                      "congress": lambda: L.dashboard_congress(t, rid, *self.congress)}[view]
         if fn is None:
             return self.send(404, {"error": "not found"})
         self.send(200, fn())
@@ -3086,6 +3096,7 @@ def serve(db, port=0, host="127.0.0.1"):
                 time.sleep(5)
         threading.Thread(target=notify_loop, daemon=True).start()
     Handler.admin_token = admin
+    Handler.congress = (os.environ.get("WB_CONGRESS_DIR", ""), os.environ.get("WB_CONGRESS_RECORD", ""))
     server = ThreadingHTTPServer((host, port), Handler)
     print(server.server_address[1], flush=True)
     server.serve_forever()

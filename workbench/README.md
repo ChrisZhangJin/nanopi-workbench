@@ -91,7 +91,7 @@ Instead of `repo/`, `fixture.json` may name a local git repo as the base:
 ## Temp dir, leak check, stage timing (flywheel-v3)
 
 - `wb tmpdir` prints `<temp root>/wb-<run_id>-<role>` (the temp root is `WB_TMP_ROOT`, else `/tmp`; `TMPDIR` is never used to derive it). The directory is created with mode 700, or an existing one is reused only if it is a real directory owned by you with mode 700. Run `export TMPDIR="$(wb tmpdir)"` before work; run it again after a round change.
-- `wb leakcheck --private DIR --public DIR` scans the temp root for private names and code lines (exit 0 no leak and nothing unchecked, 1 leak, 2 unchecked items). It only examines files in the temp root; V must still check the plan, public bodies and verdict summary by hand. The matched text is never printed.
+- `wb leakcheck --private DIR --public DIR` scans the temp root for private names and code lines (exit 0 no leak and nothing unchecked, 1 leak, 2 unchecked items). Directory and symlink names are compared too (links are never followed); special files such as fifos are never opened and are listed as unchecked (exit 2). It only examines the temp root; V must still check the plan, public bodies and verdict summary by hand. The matched text is never printed.
 - `python3 -B workbench/mutation_check.py --manifest FILE [--jobs N]` runs the reference and each mutated variant of a manifest (`wb-mutations/1`) and prints one JSON object.
 - `wb stage start NAME` / `wb stage end` record phases (NAME: 读代码、写测试、参考实现、写实现、跑测试、返工、泄漏检查、其他). `wb record timing` shows only your own role's phases.
 - `python3 -B workbench/timing.py show --ledger LEDGER --run RUN [--json]` prints a run's timing read-only. It is run by the human, not by agents.
@@ -368,6 +368,12 @@ python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledg
 - `report`：只读对照旁观结论与人的实际决定。
 - 记录 `FILE` 是独立的只追加 JSONL（权限 600，逐行哈希链），不要与 `handoff-record.jsonl` 共用。哈希链发现不了只改最后一行且格式仍合法的改动。
 - 失败时 stdout 为空，stderr 以错误码开头，退出码 1。
+
+看板也可以只读显示这份记录：由人在启动服务前设置 `WB_CONGRESS_DIR`（Congress 目录）和 `WB_CONGRESS_RECORD`（上面的 `FILE`）。两者只在启动时读取一次，任一未设或为空即停用。
+
+- `GET /ui/runs/<id>/congress`：仅限 admin 或该 run 的观察者，只读。`status` 为 `disabled`（未启用）、`error`（读取失败，不给部分结果）、`no_record`（没有记录文件）、`not_observed`（本 run 尚未旁观）或 `ok`。
+- 页面位置：“轮次记录”标签页的“Congress 旁观”区，只显示文本，没有任何操作按钮。
+- 服务从不运行 `check`；`check` 仍由人手动运行。
 
 ## Files
 

@@ -1,4 +1,4 @@
-"""`wb tmpdir` and `wb leakcheck` (contract: tests/test_r18_leakcheck_public.py).
+"""`wb tmpdir` and `wb leakcheck` (contract: tests/test_r19_leakcheck_public.py).
 
 request and fail are wb's own helpers. The matching rules are those of workbench.py (_text_lines, _identifier,
 _holdout_markers), replicated here because importing the server module is not cheap.
@@ -231,16 +231,23 @@ def public_entries(needles, public, base, fail):
     for path, content in base.items():
         text(path)
         text(content)
+
+    def refuse(e):
+        raise e
+
     try:
-        for path in tree_files(public):
-            text(os.path.relpath(path, public))
-            fd, st = open_regular(path)
-            if fd is None:
-                continue
-            try:
-                needles.search_file(fd, st.st_size, found, key)
-            finally:
-                os.close(fd)
+        for folder, dirs, files in os.walk(public, onerror=refuse):
+            rel = os.path.relpath(folder, public)
+            for name in ([rel] if rel != "." else []) + dirs + files:
+                text(name)  # directory names too, symlinks to directories included: those names are not leaks
+            for name in files:
+                fd, st = open_regular(os.path.join(folder, name))
+                if fd is None:
+                    continue
+                try:
+                    needles.search_file(fd, st.st_size, found, key)
+                finally:
+                    os.close(fd)
     except OSError as e:
         fail(f"cannot read everything under --public: {reason(e)}")
     return found
@@ -261,20 +268,32 @@ class Scan:
         stack = [(root, False)]
         while stack:
             folder, own = stack.pop()
-            if folder == self.excluded:
-                continue
             for path, st in self.entries(folder):
+                if path == self.excluded:
+                    continue  # --private itself and everything below it, its own name included
                 mine = own or path in self.role_dirs
+                fresh = mine or max(st.st_mtime, st.st_ctime) >= self.since
                 if stat.S_ISDIR(st.st_mode):
-                    stack.append((path, mine))
+                    if fresh:
+                        self.name_leak(path)
+                    stack.append((path, mine))  # an expired directory is still descended into
                 elif stat.S_ISLNK(st.st_mode):
                     if path in self.role_dirs:
                         self.skip(path, "role directory is a symbolic link")
+                    elif fresh:
+                        self.name_leak(path)  # never opened or followed, dangling or not
                 elif stat.S_ISREG(st.st_mode):
-                    if mine or max(st.st_mtime, st.st_ctime) >= self.since:
+                    if fresh:
                         self.check(path)
                     else:
                         self.older += 1
+                elif fresh:
+                    kind = ("fifo" if stat.S_ISFIFO(st.st_mode) else "socket" if stat.S_ISSOCK(st.st_mode)
+                            else "device" if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode) else "special file")
+                    self.skip(path, kind)  # never opened
+                    self.name_leak(path)
+                else:
+                    self.older += 1
 
     def entries(self, folder):
         out = []
@@ -294,20 +313,31 @@ class Scan:
                 self.skip(folder, reason(e))
         return out
 
+    def name_hit(self, path):
+        """True when the entry's own name matches a private file name or its stem."""
+        named, key = set(), lambda entry: entry[0]
+        self.needles.search(os.path.basename(path), True, True, named, key)
+        return bool(named & {"file_name"})
+
+    def name_leak(self, path):
+        """A name hit is a leak with kinds ["file_name"] only."""
+        if self.name_hit(path):
+            self.leaks.append({"path": path, "kinds": ["file_name"]})
+
     def check(self, path):
         found, key = set(), lambda entry: entry[0]
-        named = set()  # the name is visible even when the content cannot be read
-        self.needles.search(os.path.basename(path), True, True, named, key)
-        found |= named & {"file_name"}
+        if self.name_hit(path):
+            found.add("file_name")  # the name is visible even when the content cannot be read
         try:
             fd, st = open_regular(path, os.O_NOFOLLOW)
             if fd is None:
-                return
-            try:
-                self.needles.search_file(fd, st.st_size, found, key, self.kinds)
-            finally:
-                os.close(fd)
-            self.checked += 1
+                self.skip(path, "not a regular file")  # swapped while scanning; a name hit above stays
+            else:
+                try:
+                    self.needles.search_file(fd, st.st_size, found, key, self.kinds)
+                finally:
+                    os.close(fd)
+                self.checked += 1
         except OSError as e:
             if e.errno in GONE:
                 return
