@@ -22,7 +22,7 @@ CLEANUP_BUDGET_S = 20
 CLEANUP_PAUSE_S = 0.2  # between two `docker rm -f` attempts
 TAIL_BYTES = 2000
 OUTPUT_CAP = 1024 * 1024  # bytes of container output kept for hashing
-LIMITS = {"cpus": "1", "memory": "256m", "pids": "64"}
+LIMITS = {"cpus": "4", "memory": "256m", "pids": "64"}
 # per-process, keyed by the inputs: one collected count per suite (docker), or the whole discover() record (static)
 _DISCOVERY_CACHE = {}
 

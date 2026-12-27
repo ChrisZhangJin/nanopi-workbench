@@ -508,7 +508,7 @@ class RunnerUnitTests(unittest.TestCase):
     def test_docker_argv_has_isolation_flags(self):
         argv = runner_code.docker_argv("n", "/r", "/t")
         joined = " ".join(argv)
-        for flag in ("--network none", "--read-only", "--user 65534:65534", "--cpus 1", "--memory 256m",
+        for flag in ("--network none", "--read-only", "--user 65534:65534", "--cpus 4", "--memory 256m",
                      "--pids-limit 64", "--cap-drop ALL", "--pull never", "/r:/work/repo:ro", "/t:/work/tests:ro",
                      "PYTHONDONTWRITEBYTECODE=1", "no-new-privileges", "--rm"):
             self.assertIn(flag, joined)
@@ -595,7 +595,7 @@ class P(unittest.TestCase):
         read = lambda p: open(p).read().strip()
         self.assertEqual(read("/sys/fs/cgroup/pids.max"), "64")
         self.assertEqual(read("/sys/fs/cgroup/memory.max"), str(256 * 1024 * 1024))
-        self.assertEqual(read("/sys/fs/cgroup/cpu.max").split()[0], "100000")
+        self.assertEqual(read("/sys/fs/cgroup/cpu.max").split()[0], "400000")
     def test_imports_repo(self):
         import m
         self.assertEqual(m.X, 1)

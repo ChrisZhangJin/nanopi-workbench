@@ -71,7 +71,7 @@ Instead of `repo/`, `fixture.json` may name a local git repo as the base:
 
 ```json
 {"source": {"git": "/path/to/repo", "ref": "HEAD"}, "allowed_paths": ["workbench/"],
- "limits": {"snapshot_bytes": 2097152, "timeout_s": 300, "memory_mb": 512, "tmpfs_mb": 64},
+ "limits": {"snapshot_bytes": 2097152, "timeout_s": 600, "memory_mb": 512, "tmpfs_mb": 64},
  "image": "wb-runner-git:local", "python_path": ["workbench"], "test_cmd": "..."}
 ```
 
@@ -84,7 +84,7 @@ Instead of `repo/`, `fixture.json` may name a local git repo as the base:
 
 ### Runner isolation
 
-`docker run --rm --pull never --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --cpus 1 --memory 256m --memory-swap 256m --pids-limit 64 --ulimit nofile=256:256 -v <repo>:/work/repo:ro -v <tests>:/work/tests:ro python:3.11-slim python -m unittest discover -s /work/tests -t /work/tests`, one container per suite, 60 s host-side timeout (the client is killed, then the container is force-removed with `docker rm -f` within a 20 s cleanup limit; exit 124). Public and holdout tests are separate temp dirs; the evidence store is never mounted. If the daemon or the local image is unavailable the runner posts `status: inconclusive` and runs nothing; candidate code never runs on the host (patching is `git apply`, a file rewrite).
+`docker run --rm --pull never --network none --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --cpus 4 --memory 256m --memory-swap 256m --pids-limit 64 --ulimit nofile=256:256 -v <repo>:/work/repo:ro -v <tests>:/work/tests:ro python:3.11-slim python -m unittest discover -s /work/tests -t /work/tests`, one container per suite, 60 s host-side timeout (the client is killed, then the container is force-removed with `docker rm -f` within a 20 s cleanup limit; exit 124). Public and holdout tests are separate temp dirs; the evidence store is never mounted. If the daemon or the local image is unavailable the runner posts `status: inconclusive` and runs nothing; candidate code never runs on the host (patching is `git apply`, a file rewrite).
 
 **Not isolated with the plain launch commands** (`run.sh`; for the printed `docker run` commands see [E and V in containers](#e-and-v-in-containers)): E, V, runner and the server are same-UID host processes (E's shell could read the SQLite DB, the fixture's holdout files on disk, or other roles' tokens if it finds them); the runner trusts the docker daemon (docker-group access is root-equivalent) and the image; agents share the host network and loopback server; the holdout `sha256` is public by design (commitment, not secrecy).
 
