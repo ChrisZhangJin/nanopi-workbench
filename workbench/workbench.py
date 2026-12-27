@@ -208,7 +208,15 @@ CREATE TRIGGER IF NOT EXISTS wrapup_events_no_update BEFORE UPDATE ON wrapup_eve
   BEGIN SELECT RAISE(ABORT, 'wrapup_events is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS wrapup_events_no_delete BEFORE DELETE ON wrapup_events
   BEGIN SELECT RAISE(ABORT, 'wrapup_events is append-only'); END;
+CREATE TABLE IF NOT EXISTS stage_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  role TEXT NOT NULL, op TEXT NOT NULL, name TEXT NOT NULL, at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS stage_events_no_update BEFORE UPDATE ON stage_events
+  BEGIN SELECT RAISE(ABORT, 'stage_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS stage_events_no_delete BEFORE DELETE ON stage_events
+  BEGIN SELECT RAISE(ABORT, 'stage_events is append-only'); END;
 """
+# what E and V may name a stage (wb stage); timing.py keeps the same list, in this order
+STAGE_NAMES = ("读代码", "写测试", "参考实现", "写实现", "跑测试", "返工", "泄漏检查", "其他")
 
 
 class WBError(ValueError):
@@ -1664,6 +1672,60 @@ class Ledger:
                 raise
             return result
 
+    def stage(self, token, request):
+        """E or V starts or ends a named stage of its own. Not an event: no state, inbox or ack changes.
+        A start writes one row only: an open stage of the role ends at the new row's time."""
+        with self.lock:
+            run, role, _ = self._auth(token, mutating=True)
+            if role not in ("E", "V"):
+                raise WBError(403, f"{role} may not record stages")
+            op = request.get("op") if isinstance(request, dict) else None
+            if op not in ("start", "end") or set(request) != ({"op", "name", "key"} if op == "start"
+                                                             else {"op", "key"}):
+                raise WBError(400, "stage_invalid: the request is exactly op=start, name, key or op=end, key")
+            key, name = request["key"], request.get("name")
+            if not isinstance(key, str) or not key or key.startswith("item-"):
+                raise WBError(400, "stage_invalid: key must be a non-empty string not starting with item-")
+            if op == "start" and name not in STAGE_NAMES:
+                raise WBError(400, f"stage_invalid: name must be one of {', '.join(STAGE_NAMES)}")
+            fingerprint = json.dumps(["stage", op, name])
+            prior = self._replay(run, role, key, fingerprint)
+            if prior is not None:
+                return prior
+            if op == "end":
+                last = self.db.execute("SELECT op,name FROM stage_events WHERE run_id=? AND role=? "
+                                       "ORDER BY seq DESC LIMIT 1", (run, role)).fetchone()
+                if last is None or last["op"] != "start":
+                    raise WBError(409, "stage_not_open: there is no open stage to end")
+                name = last["name"]
+            self.db.commit()  # as in _write_ticket: a pending activity marker must not depend on this write
+            try:
+                at = time.time()
+                seq = self.db.execute("INSERT INTO stage_events(run_id,role,op,name,at) VALUES(?,?,?,?,?)",
+                                      (run, role, op, name, at)).lastrowid
+                result = {"ok": True, "seq": seq, "name": name, "at": at}
+                self._remember(run, role, key, fingerprint, result)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            return result
+
+    def timing_record(self, token):
+        """The caller's own stages, in start order. No other role's stages are ever shown."""
+        with self.lock:
+            run, role, _ = self._auth(token)
+            if role not in ("E", "V"):
+                raise WBError(403, f"{role} has no stage records")
+            stages = []
+            for r in self.db.execute("SELECT seq,op,name,at FROM stage_events WHERE run_id=? AND role=? "
+                                     "ORDER BY seq", (run, role)):
+                if stages and stages[-1]["ended_at"] is None:
+                    stages[-1]["ended_at"] = r["at"]
+                if r["op"] == "start":
+                    stages.append({"seq": r["seq"], "name": r["name"], "started_at": r["at"], "ended_at": None})
+            return {"role": role, "stages": stages}
+
     def experience_record(self, token):
         """The imported lessons and their sources (issues are tickets). Same readers as the other /records."""
         with self.lock:
@@ -2826,7 +2888,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_api(self, method):
         path, _, query = self.path.partition("?")
-        d = self.body() if method == "POST" else {}
+        try:
+            d = self.body() if method == "POST" else {}
+        except ValueError:
+            if path != "/stages":
+                raise
+            d = None  # the ledger refuses it, after authentication and role
         L, t = self.ledger, self.bearer()
         if (method, path) == ("POST", "/runs"):
             if not self.admin_token or not hmac.compare_digest(t, self.admin_token):
@@ -2846,6 +2913,8 @@ class Handler(BaseHTTPRequestHandler):
             ("GET", "/records/experiments"): lambda: L.experiment_records(t),
             ("GET", "/records/experience"): lambda: L.experience_record(t),
             ("POST", "/retrospective"): lambda: L.retrospective(t, d),
+            ("GET", "/records/timing"): lambda: L.timing_record(t),
+            ("POST", "/stages"): lambda: L.stage(t, d),
             ("GET", "/wrapup"): lambda: L.wrapup(t),
             ("POST", "/wrapup/record"): lambda: L.wrapup_record(t, d),
             ("POST", "/wrapup/propose"): lambda: L.wrapup_propose(t, d),

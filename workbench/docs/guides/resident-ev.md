@@ -39,14 +39,18 @@ Each role runs in its own terminal, in its own workdir, with only its own env fi
 
 ```sh
 # terminal 1 (E)
-cd ROOT/E && set -a && . ../env/E.env && set +a && unset WB_ADMIN_TOKEN NANOPI_AGENT_ID NANOPI_PARENT_PID NANOPI_ROLE NANOPI_BRIEF && nanopi -a --skill REPO/workbench/skill/workbench -S -C
+cd ROOT/E && set -a && . ../env/E.env && set +a && unset WB_ADMIN_TOKEN NANOPI_AGENT_ID NANOPI_PARENT_PID NANOPI_ROLE NANOPI_BRIEF && TMPDIR="$(REPO/workbench/wb tmpdir)" && export TMPDIR && nanopi -a --skill REPO/workbench/skill/workbench -S -C
 
 # terminal 2 (V)
-cd ROOT/V && set -a && . ../env/V.env && set +a && unset WB_ADMIN_TOKEN NANOPI_AGENT_ID NANOPI_PARENT_PID NANOPI_ROLE NANOPI_BRIEF && nanopi -a --skill REPO/workbench/skill/workbench -S -C
+cd ROOT/V && set -a && . ../env/V.env && set +a && unset WB_ADMIN_TOKEN NANOPI_AGENT_ID NANOPI_PARENT_PID NANOPI_ROLE NANOPI_BRIEF && TMPDIR="$(REPO/workbench/wb tmpdir)" && export TMPDIR && nanopi -a --skill REPO/workbench/skill/workbench -S -C
 ```
 
 `-S` and `-C` mirror `nanopi_roles.py` (no global skills or context files). The `--model` flags
 printed by setup are added only when you passed `--model-e` / `--model-v`.
+
+The launch line of a one-off run sets `TMPDIR` to `wb tmpdir` before nanopi starts; if
+`wb tmpdir` fails, nanopi does not start. Inside the session, run `export TMPDIR="$(wb tmpdir)"` again whenever the round
+changes. `wb leakcheck` must pass (exit 0) before V freezes acceptance; `wb record timing` shows only that role's stages.
 
 ### Trust the project
 
@@ -159,5 +163,9 @@ new run's server (the loop does not start it again while its `pids` file is ther
 
 **Do not mix a hand-made handoff and start with the loop** for the same resident directory: the loop only
 accepts a run that appeared after its own handoff step, and `DIR/current` would not follow yours.
+
+The `run.sh` written by `resident_loop.py` does **not** set `TMPDIR`. A terminal started from it must run
+`export TMPDIR="$(wb tmpdir)"` itself, and again after each round change. Before V freezes acceptance, `wb leakcheck`
+must pass (exit 0); `wb stage` and `wb record timing` work as in the README.
 
 Behaviour with a real nanopi across several rounds is untested; the tests use fake handoff and start scripts.

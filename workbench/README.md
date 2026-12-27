@@ -88,6 +88,16 @@ Instead of `repo/`, `fixture.json` may name a local git repo as the base:
 
 **Not isolated yet:** E, V, runner and the server are same-UID host processes (E's shell could read the SQLite DB, the fixture's holdout files on disk, or other roles' tokens if it finds them); the runner trusts the docker daemon (docker-group access is root-equivalent) and the image; agents share the host network and loopback server; the holdout `sha256` is public by design (commitment, not secrecy).
 
+## Temp dir, leak check, stage timing (flywheel-v3)
+
+- `wb tmpdir` prints `<temp root>/wb-<run_id>-<role>` (the temp root is `WB_TMP_ROOT`, else `/tmp`; `TMPDIR` is never used to derive it). The directory is created with mode 700, or an existing one is reused only if it is a real directory owned by you with mode 700. Run `export TMPDIR="$(wb tmpdir)"` before work; run it again after a round change.
+- `wb leakcheck --private DIR --public DIR` scans the temp root for private names and code lines (exit 0 no leak and nothing unchecked, 1 leak, 2 unchecked items). It only examines files in the temp root; V must still check the plan, public bodies and verdict summary by hand. The matched text is never printed.
+- `python3 -B workbench/mutation_check.py --manifest FILE [--jobs N]` runs the reference and each mutated variant of a manifest (`wb-mutations/1`) and prints one JSON object.
+- `wb stage start NAME` / `wb stage end` record phases (NAME: 读代码、写测试、参考实现、写实现、跑测试、返工、泄漏检查、其他). `wb record timing` shows only your own role's phases.
+- `python3 -B workbench/timing.py show --ledger LEDGER --run RUN [--json]` prints a run's timing read-only. It is run by the human, not by agents.
+
+Launch lines printed by `resident_setup.py` (and written by `wb-start.sh`) set `TMPDIR`; the `run.sh` from `resident_loop.py` does not (see `docs/guides/resident-ev.md`).
+
 ## nanopi watch sidecar
 
 A nanopi `[[watch]]` sidecar polls cheaply (no model tokens) and only nudges the session to run `wb next`. Give it a **watch token**, not the role token:

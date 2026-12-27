@@ -307,6 +307,7 @@ def setup(args):
     def launch(role, model):
         cmd = (f"cd {shlex.quote(os.path.join(root, role))} && set -a && . {shlex.quote(os.path.join(root, 'env', role + '.env'))} "
                f"&& set +a && unset {' '.join(SCRUB_NANOPI)} && "
+               f'TMPDIR="$({shlex.quote(WB)} tmpdir)" && export TMPDIR && '  # `export X=$(...)` would hide a failure
                f"{args.nanopi_bin} -a --skill {shlex.quote(SKILL)} -S -C")
         return cmd + (f" --model {shlex.quote(model)}" if model else "")
 

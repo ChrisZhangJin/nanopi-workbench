@@ -336,6 +336,10 @@ def main(argv=None):
         ws.add_argument("--key", required=True)
     co = sub.add_parser("checkout")
     co.add_argument("dir")
+    sub.add_parser("tmpdir", help="print the temporary directory of this run and role (created if missing)")
+    lc = sub.add_parser("leakcheck", help="look for copies of private tests under the temporary root")
+    lc.add_argument("--private", required=True, help="directory with the private tests")
+    lc.add_argument("--public", required=True, help="directory with the public tests")
     sp = sub.add_parser("submit-patch")
     sp.add_argument("dir")
     sp.add_argument("--key", required=True)
@@ -345,6 +349,12 @@ def main(argv=None):
     rc.add_parser("task")
     rc.add_parser("experiments")
     rc.add_parser("experience")
+    rc.add_parser("timing")
+    sg = sub.add_parser("stage", help="record your own stages (E, V)").add_subparsers(dest="op", required=True)
+    sgs = sg.add_parser("start")
+    sgs.add_argument("name")
+    sgs.add_argument("--key")
+    sg.add_parser("end").add_argument("--key")
     tk = sub.add_parser("ticket").add_subparsers(dest="action", required=True)
     tl = tk.add_parser("list")
     tl.add_argument("--status")
@@ -386,6 +396,12 @@ def main(argv=None):
         emit(request("POST", "/say", {"text": args.text, "key": args.key}))
     elif args.cmd == "record":
         emit(request("GET", f"/records/{args.record}"))
+    elif args.cmd == "stage":
+        import uuid
+        data = {"op": args.op, "key": uuid.uuid4().hex if args.key is None else args.key}
+        if args.op == "start":
+            data["name"] = args.name
+        emit(request("POST", "/stages", data))
     elif args.cmd == "ticket":
         emit(ticket(args))
     elif args.cmd == "repo":
@@ -408,6 +424,14 @@ def main(argv=None):
         emit(request("POST", "/transition", {"target": "plan_ready", "payload": payload, "key": args.key}))
     elif args.cmd == "checkout":
         emit(checkout(args.dir))
+    elif args.cmd == "tmpdir":
+        import leakcheck
+        sys.stdout.buffer.write(os.fsencode(leakcheck.tmpdir(request, fail)) + b"\n")
+    elif args.cmd == "leakcheck":
+        import leakcheck
+        out, status = leakcheck.check(request, fail, args.private, args.public)
+        emit(out)
+        return status
     elif args.cmd == "submit-patch":
         emit(submit_patch(args.dir, args.key, args.attempt, args.approach))
     elif args.cmd == "retro":
