@@ -1642,18 +1642,23 @@ const CHECK_ZH = { verdict_not_pass: 'V 判定未通过', evidence_mismatch: '�
   unsafe_change: '删除、改名、复制或权限变化', manual_check_required: '需要人工核对',
   prior_human_action: '此前已有人工动作', policy_error: '策略检查出错' };
 const DECIDED_ZH = { policy: '策略自动记录（无人审核）', human_relayed: '人工（由 V 转述）', runner: 'Runner 重跑', delegate: DELEGATE_ZH };
+const DRAFT_ZH = { approve: '批准', reject: '拒绝', revise: '要求修改' };
 const LOG_ZH = { submitted: '代理人提交', refused: '提交被拒', opinion: 'senator 意见', failure: 'senator 失败', replaced: '更换 senator',
   outcome: '审查结果', export: '导出草稿' };
 const LOG_KEYS = ['matter', 'round', 'seat', 'senator', 'model', 'vote', 'result', 'cause', 'code', 'kind', 'from', 'to', 'reason', 'basis',
   'detail', 'export_path', 'export_error'];
 function renderAudit(d) {
-  const root = $('board-audit'), p = d.policy, ev = d.evaluation, actions = d.actions || [];
+  const root = $('board-audit'), p = d.policy, ev = d.evaluation, actions = d.actions || [], drafts = d.drafts || [];
+  const deciderZh = by => DECIDED_ZH[by === 'user' ? 'human_relayed' : by] || by;  // the log says 'user' for the human
+  const why = x => [x.mode ? '方式：' + x.mode : null, x.reason ? '原因：' + x.reason : null, x.human_reply ? '人的原话：' + x.human_reply : null]
+    .filter(Boolean).join('；') || (d.reveal ? '–' : '未显示私有内容');
   root.setAttribute('data-outcome', ev ? ev.outcome : 'none');
   redraw(root, 'audit', JSON.stringify(d), () => {
     const log = (d.delegation || {}).records || [];
     if (log.length) {
       root.append(dEl('h4', '监控委托日志'), dTable(['序号', '审查', '记录', '时间', '内容'], log.map(r => [r.seq, r.review_id, LOG_ZH[r.kind] || r.kind,
-        fmt(r.at), LOG_KEYS.filter(k => r.payload[k] != null).map(k => k + '：' + dTextOf(r.payload[k])).join('；')])));
+        fmt(r.at), LOG_KEYS.filter(k => r.payload[k] != null).map(k => k + '：' + dTextOf(r.payload[k]))
+          .concat(r.payload.decided_by ? '决定方：' + deciderZh(r.payload.decided_by) : []).join('；')])));
     }
     if (!p) root.appendChild(dEl('p', '人工模式：本运行没有采纳策略，一切决定由人' + (log.length ? '或' + DELEGATE_ZH : '') + '作出', 'dim'));
     else {
@@ -1669,11 +1674,12 @@ function renderAudit(d) {
         }));
       }
     }
-    if (!actions.length) { root.appendChild(dEl('p', '暂无决定记录', 'dim')); return; }
-    root.appendChild(dTable(['序号', '动作', '决定方', '时间', '说明'], actions.map(a => [a.seq,
-      a.decided_by === 'policy' ? POLICY_LABEL : eventZh(a.kind, a.decided_by), DECIDED_ZH[a.decided_by] || a.decided_by, fmt(a.at),
-      [a.mode ? '方式：' + a.mode : null, a.reason ? '原因：' + a.reason : null, a.human_reply ? '人的原话：' + a.human_reply : null]
-        .filter(Boolean).join('；') || (d.reveal ? '–' : '未显示私有内容')])));
+    root.append(dEl('h4', '候选决定'), !actions.length ? dEl('p', '暂无决定记录', 'dim')
+      : dTable(['序号', '动作', '决定方', '时间', '说明'], actions.map(a => [a.seq,
+        a.decided_by === 'policy' ? POLICY_LABEL : eventZh(a.kind, a.decided_by), deciderZh(a.decided_by), fmt(a.at), why(a)])));
+    root.append(dEl('h4', '草稿决定'), !drafts.length ? dEl('p', '暂无草稿决定', 'dim')
+      : dTable(['序号', '决定', '决定方', '时间', '说明'], drafts.map(x => [x.seq,
+        DRAFT_ZH[x.decision] || x.decision, deciderZh(x.decided_by), fmt(x.at), why(x)])));
   });
 }
 

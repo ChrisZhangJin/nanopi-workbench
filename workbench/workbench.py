@@ -3291,6 +3291,7 @@ class Ledger:
 
     def dashboard_audit(self, token, run_id, reveal):
         """GET /ui/runs/<id>/audit?reveal=1: the frozen policy, its evaluation and the decision history. Read-only.
+        `actions` are the candidate decisions, `drafts` the decisions on the next-task draft (seq of wrapup_events).
         A whitelist: never suites, hashes of the acceptance or other rerun data; free text only with reveal."""
         with self.lock:
             row = self._viewed_row(token, run_id)
@@ -3314,12 +3315,20 @@ class Ledger:
                 keep = ("mode",) if by == "runner" else ("mode", "reason", "human_reply")
                 actions.append({"seq": e["seq"], "kind": e["kind"], "at": e["at"], "actor": e["actor"],
                                 "decided_by": by, **({k: p[k] for k in keep if k in p} if reveal else {})})
+            drafts = []
+            for e in self.db.execute("SELECT seq,op,payload,at FROM wrapup_events WHERE run_id=? AND op IN "
+                                     "('approve','reject','revise') ORDER BY seq", (run_id,)):
+                p = json.loads(e["payload"])
+                drafts.append({"seq": e["seq"], "decision": e["op"], "at": e["at"],
+                               "decided_by": "delegate" if p.get("decided_by") == "delegate" else "human_relayed",
+                               **({k: p[k] for k in ("reason", "human_reply") if k in p} if reveal else {})})
             records = delegation.records(self.db, run_id)
             if not reveal:
                 for r in records:
                     r["payload"] = {k: v for k, v in r["payload"].items() if k not in ("reason", "basis", "detail")}
             return {"run_id": run_id, "reveal": bool(reveal), "policy": policy, "evaluation": evaluation,
-                    "actions": actions, **({"delegation": {"records": records}} if records else {})}
+                    "actions": actions, "drafts": drafts,
+                    **({"delegation": {"records": records}} if records else {})}
 
     def dashboard_congress(self, token, run_id, congress, record):
         """GET /ui/runs/<id>/congress: what congress_watch.py recorded about this run. Read-only."""

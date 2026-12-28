@@ -223,6 +223,7 @@ python3 -B resident_loop.py init --resident ~/resident --root ROOT   # ROOT: the
 ~/resident/E/run.sh    # terminal 1 (extra arguments such as --model NAME go to nanopi)
 ~/resident/V/run.sh    # terminal 2
 python3 -B resident_loop.py run --resident ~/resident --repo REPO --live LIVE   # terminal 3
+#   optional, both off by default: --land-on-adopt --allow-delegate
 python3 -B resident_loop.py reset --resident ~/resident   # only after fixing the cause of a failure_limit
 ```
 
@@ -230,20 +231,46 @@ python3 -B resident_loop.py reset --resident ~/resident   # only after fixing th
 gets `DIR/<role>/wb.env` (mode 600), a watch config and `run.sh`; `DIR/current` names the run in use. The TUIs
 read the env file through `WB_ENV_FILE`, so a switch needs no restart.
 
-`run` checks at once and then every `--interval` seconds (default 30); `--once` checks once. Nothing happens
-until the current run's wrap-up is `approved` and `ROOT/next-task` holds `TASK.next.md` and `bundle.json`. Then
+`run` checks at once and then every `--interval` seconds (default 30); `--once` checks once. Without flags, nothing
+is merged or started until the current run's wrap-up is `approved` and `ROOT/next-task` holds `TASK.next.md` and
+`bundle.json` with the approved bytes, as regular files. Then
 it hands over, runs `<runs>/next-start-<run_id>.sh`, waits up to 15 s for the new run's server and switches. A
 killed or interrupted loop can simply be run again; a handoff or start that was running goes on by itself.
-**Adoption and draft approval stay with the human**, in V's TUI, unless you enabled delegation (section 9). Steps are in `DIR/loop-record.jsonl`.
+**Adoption and draft approval stay with the human**, in V's TUI, unless you enabled delegation (section 9). Steps and
+stops are in `DIR/loop-record.jsonl`.
+
+**Whose decision.** The adoption is the delegate's or a policy's if the ledger says so, else the human's (also when V
+relayed it). The latest approval of the draft says who approved.
+
+- A delegate's adoption or approval triggers nothing without `--allow-delegate`; with it, it counts like the human's.
+  After your adoption, a draft approved by the delegate may still be landed with `--land-on-adopt` alone, but is not
+  handed over.
+- A policy adoption never lands early, and with either flag on nothing is handed over or started. Without flags an
+  approved draft is handed over as before.
+
+**Early landing (`--land-on-adopt`).** Once the run is adopted, the loop step `land` runs `land.py apply` on `REPO`:
+one local commit (`WB-Run:`, `WB-Candidate:`), with the tests of the patched tree run and counted by
+`handoff_count.py` (log `DIR/land-<run_id>.log`). **This runs adopted code on the host with no added isolation.**
+The run is not stopped and no round starts before the draft is approved; the handoff then starts from that commit.
+The commit stays if the draft is rejected or sent back; `land.py rollback` undoes it. A failed `land` changes nothing
+and counts toward `failure_limit`. A loop killed after the commit records it at the next check. Nothing is pushed.
 
 | Exit status / message | Meaning |
 |---|---|
 | 0 | switched, or nothing to do (`--once`); `reset` or `init` done |
+| 0, `policy_adopted: ...` | a flag is on and a policy adopted: run `land.py` or `handoff_round.py`, or drop the flags |
+| 0, `delegate_decided: ...` | a delegate decided and `--allow-delegate` is off: add it, or go on by hand |
+| 0, `draft_rejected: ...` | the draft was rejected: write and start the next task yourself |
+| 0, `draft_revise: ...` | a revision was asked for: wait for V's new proposal, then answer it |
+| 0, `not_exported: ...` | a next-task file is missing or not a regular file: run `wrapup.py export` (message) |
+| 0, `export_mismatch: ...` | a next-task file differs from the approved bytes: move `next-task/` aside and export again |
 | 1, `busy: another loop holds ...` | one loop (`run` or `reset`) per `DIR`; nothing was changed |
 | 1, `busy: a step of an earlier loop ...` | the handoff or start of a killed loop still runs; try again later |
 | 1, `failure_limit: ...` | 3 failed steps for this run; both modes stop. Fix the cause, then `reset` |
-| 1, another code | a handoff code (see the README), `start_failed`, `no_new_run`, `scan_failed` (a run's `pids` cannot be read), `run_ambiguous` or `new_run_unconfirmed` |
+| 1, another code | a `land.py` or handoff code (see the README), `start_failed`, `no_new_run`, `scan_failed` (a run's `pids` cannot be read), `run_ambiguous` or `new_run_unconfirmed` |
 | 130 / 143 | interrupted by SIGINT / SIGTERM; the running step goes on |
+
+The first six are stops: recorded once per run and reason, not counted as failures.
 
 Without `--once` the loop retries a failed step at the next check until the limit. Only a completed switch or
 `reset` clears the count. After `run_ambiguous` stop the extra run yourself; after `new_run_unconfirmed` check the
@@ -316,14 +343,16 @@ python3 -B REPO/workbench/delegation.py audit --ledger ROOT/ledger.sqlite --run 
 
 `--stop` does not know a `senate.py` started by hand: end it with Ctrl-C.
 
-**After a delegate's decision** nothing is merged and no round starts. `resident_loop.py run` prints
-`delegate_decided`; run `handoff_round.py` or `land.py` yourself.
+**After a delegate's decision** `resident_loop.py run` merges and starts nothing and prints `delegate_decided`; run
+`handoff_round.py` or `land.py` yourself. With `--allow-delegate` (off by default) a delegate's decision that took
+effect counts like yours: the loop hands over and starts the next round, and with `--land-on-adopt` lands the patch at
+the adoption (section 8).
 
 **Limits**
 
 - The API permissions do not stop a process of the same system user, including a delegate on the host, from editing
   the table or the ledger. Isolate it in a container or under another system user.
-- Deferred: full delegation (requesting draft changes, defer/resume, merging, starting the next round); other matters
+- Deferred: full delegation (requesting draft changes, defer/resume; the delegate itself neither merges nor starts); other matters
   that bills reserve for the user; a trial with real-model senators, which you do on the host after landing; candidate
   code can forge the full-tests comparison (`full_tests`).
 - User only, with no interface for the delegate: the constitution, signing bills, pushing, deleting data and changing

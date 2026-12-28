@@ -7,7 +7,9 @@ Usage: python3 -B handoff_round.py run --root ROOT --repo DIR --live DIR [--host
        python3 -B handoff_round.py verify-record --record FILE
 
 Run by the human on the host. RUNS is the parent of ROOT; the ledger is opened read-only; nothing is started.
-S3-S5 happen in a temporary clone. Exit status: 0 done; 1 failed before the fast-forward (repository and run directory
+S3-S5 happen in a temporary clone. HEAD may already be the early landing commit of this run and candidate
+(resident_loop.py --land-on-adopt): the patch is not applied again, the tests of that commit are run and counted, and
+the rest is as usual. Exit status: 0 done; 1 failed before the fast-forward (repository and run directory
 unchanged); 2 failed after it, the run directory restored and a new commit with the base tree added; 3 that recovery
 failed too (rollback_failed). On failure stderr starts with an error code. A re-run resumes from the repository's HEAD;
 --again lands a recovered run once more. Decisions are appended to RUNS/handoff-record.jsonl.
@@ -20,6 +22,7 @@ import codetask
 import land
 import resident_setup
 from land import Refused, git, line, sha256
+from landing import commit_of, is_landing
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 RECORD = "handoff-record.jsonl"
@@ -106,13 +109,6 @@ def read_ledger(ledger):
         workflow = None
     need(isinstance(workflow, str), "the run records no readable workflow id")
     return run, json.loads(spec).get("fixture"), workflow, wrap, rows[-1][0]
-
-
-def commit_of(repo, oid):
-    """(tree, parents, message lines) of a commit."""
-    header, _, message = os.fsdecode(git(repo, "cat-file", "commit", oid)[1]).partition("\n\n")
-    fields = [h.split(" ", 1) for h in header.split("\n")]
-    return fields[0][1], [v for k, v in fields if k == "parent"], message.split("\n")
 
 
 def child(argv, timeout=None, report=None, group=False):
@@ -249,7 +245,8 @@ class Handoff:
         need(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", str(self.fixture)), f"bad fixture name {self.fixture!r}")
         need(self.workflow in resident_setup.WORKFLOWS, f"workflow {self.workflow!r} is not registered")
         need(status == "approved" or status in resident_setup.WRAPUP_OPEN, f"draft: the wrap-up is {status}")
-        patch, self.sha, self.base, _ = land.read(self.ledger, self.run)
+        patch, self.sha, self.base, allowed = land.read(self.ledger, self.run)
+        self.patch, self.allowed = patch, allowed
         need(isinstance(patch, str) and codetask.sha256_text(patch) == self.sha,
              "candidate_mismatch: the adopted sha256 and the patch text do not agree")
         need(self.base, "the run records no base commit")
@@ -304,7 +301,7 @@ class Handoff:
                      and land.slurp(self.start) == self.script, f"start_script_exists: {self.start}")
         else:
             need(not os.path.lexists(self.start), f"start_script_exists: {self.start}")
-            if self.state == "P":
+            if self.state in ("P", "L"):
                 need(not os.path.lexists(self.backup), f"backup_exists: {self.backup}")
         if not (self.state == "Q" and self.done("S7")):
             with os.scandir(self.runs) as entries:
@@ -315,9 +312,11 @@ class Handoff:
         return True
 
     def find_state(self):
-        """P: not landed. Q: HEAD is our install commit. R: HEAD is our recovery commit."""
+        """P: not landed. L: HEAD is the early landing. Q: HEAD is our install commit. R: HEAD is our recovery."""
         if self.head == self.base:
             return "P"
+        if is_landing(self.repo, self.head, self.run, self.sha, self.base, self.patch, self.allowed):
+            return "L"
         need(git(self.repo, "merge-base", "--is-ancestor", self.base, self.head, ok=(0, 1))[0] == 0,
              "HEAD does not descend from the run's base commit")
 
@@ -425,23 +424,19 @@ class Handoff:
                 clone = os.path.join(tmp, "clone")
                 self.begin("S3", base=self.base, candidate_sha256=self.sha)
                 git(self.repo, "clone", "-q", "--shared", "--no-checkout", self.repo, clone)
-                git(clone, "checkout", "-q", "-B", self.branch.removeprefix("refs/heads/"), self.base)
-                offset = self.log_size()
-                cmd = shlex.join(self.run_count("."))
-                status, out, err = child(sibling(
-                    "land.py", "apply", "--ledger", self.ledger, "--run", self.run, "--repo", clone,
-                    "--candidate", self.sha, "--test-cmd", cmd, "--timeout", str(self.args.timeout)), report=report)
-                count = self.counted(offset)
-                if status != 0:
-                    code = code_of(err, "unexpected_state")
-                    if code == "tests_failed" and count:
-                        code = (judge(count) or (code,))[0]
-                    raise Refused(code, f"land.py apply in the clone failed (exit status {status})", err)
-                landing = json.loads(out)["commit"]
-                self.end(exit_code=status, commit=landing)
-                self.begin("S4")
-                bad = judge(count)
-                need(not bad, bad and bad[1], bad and bad[0])
+                early = self.state == "L"
+                git(clone, "checkout", "-q", "-B", self.branch.removeprefix("refs/heads/"),
+                    self.head if early else self.base)
+                if early:
+                    landing = self.head
+                    self.end(commit=landing, landed_early=True)
+                    self.begin("S4")
+                    count = self.count_copy(tmp, landing, report)
+                else:
+                    landing, count = self.apply_in(clone, report)
+                    self.begin("S4")
+                    bad = judge(count)
+                    need(not bad, bad and bad[1], bad and bad[0])
                 self.counts = [count["discovered"], count["discovered"]]
                 self.end(count=count["discovered"], discovered=count["discovered"], ran=count["ran"])
                 self.begin("S5")
@@ -451,6 +446,38 @@ class Handoff:
                 git(clone, "update-ref", self.branch, tip)
                 self.end(**evidence, tip=tip)
                 self.forward(clone, tip)
+
+    def apply_in(self, clone, report):
+        """S3: land.py apply in the clone; (landing commit, what was counted). Ends the step."""
+        offset = self.log_size()
+        cmd = shlex.join(self.run_count("."))
+        status, out, err = child(sibling(
+            "land.py", "apply", "--ledger", self.ledger, "--run", self.run, "--repo", clone,
+            "--candidate", self.sha, "--test-cmd", cmd, "--timeout", str(self.args.timeout)), report=report)
+        count = self.counted(offset)
+        if status != 0:
+            code = code_of(err, "unexpected_state")
+            if code == "tests_failed" and count:
+                code = (judge(count) or (code,))[0]
+            raise Refused(code, f"land.py apply in the clone failed (exit status {status})", err)
+        landing = json.loads(out)["commit"]
+        self.end(exit_code=status, commit=landing)
+        return landing, count
+
+    def count_copy(self, tmp, landing, report):
+        """S4 of an early landing: run and count the tests of its tree in a throwaway checkout of its own."""
+        copy = os.path.join(tmp, "copy")
+        git(self.repo, "clone", "-q", "--shared", "--no-checkout", self.repo, copy)
+        git(copy, "checkout", "-q", "--detach", landing)
+        git(copy, "remote", "remove", "origin")
+        offset = self.log_size()
+        status, out, err = child(self.run_count(copy), self.args.timeout, report, group=True)
+        count = self.counted(offset)
+        bad = judge(count, status)
+        if bad:
+            detail = out.decode("utf-8", "replace")[-land.TAIL:] + err[-land.TAIL:]
+            raise Refused(bad[0], f"tests of the landed commit: {bad[1]}", detail)
+        return count
 
     def task_commits(self, clone, tmp, landing):
         """Archive the task file and install the next one as two commits on `landing`, from raw blobs."""

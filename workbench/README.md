@@ -249,9 +249,9 @@ Setup writes `<root>/env/delegate.env` and `senator.env` (mode 600) and starts `
 - **Revoke:** set `level` to `off` or delete the table; no restart. A review in progress ends as `revoked`; decisions in effect stay.
 - **Log:** `python3 -B workbench/delegation.py audit --ledger <root>/ledger.sqlite --run <run_id>` on the host, without a token, or the dashboard (轮次记录, 采纳审计).
 - **`senate.py` is not restarted** when it ends; the review waits until you start it again with `<root>/env/senator.env` ([how](docs/guides/resident-ev.md#9-monitored-delegation)) or decide yourself.
-- **After a delegate's decision** nothing is merged and no round starts: `resident_loop.py` prints `delegate_decided`; run `handoff_round.py` or `land.py` yourself.
+- **After a delegate's decision** `resident_loop.py` merges and starts nothing and prints `delegate_decided`, unless you run it with `--allow-delegate` (off by default), which lets the delegate's adoption or approval count like yours; else run `handoff_round.py` or `land.py` yourself.
 - **Same system user:** the API permissions do not stop a process of the same system user, including a delegate on the host, from editing the table or the ledger. Isolate it in a container or under another system user.
-- **Deferred:** full delegation (requesting draft changes, defer/resume, merging, starting the next round); other matters that bills reserve for the user; a trial with real-model senators (yours to do on the host after landing); candidate code can forge the full-tests comparison.
+- **Deferred:** full delegation (requesting draft changes, defer/resume; the delegate itself neither merges nor starts); other matters that bills reserve for the user; a trial with real-model senators (yours to do on the host after landing); candidate code can forge the full-tests comparison.
 - **User only, no interface for the delegate:** the constitution, signing bills, pushing, deleting data, changing the table.
 
 ## Experience hand-off between runs
@@ -361,6 +361,8 @@ python3 -B workbench/handoff_round.py verify-record --record <runs>/handoff-reco
 
 `<runs>` is the parent of `<root>`. Everything else comes from the ledger (read-only; exactly one `adopted` run) and `<root>/next-task`. `--live` is the run directory, outside the repository and without `.git`; `--backup` defaults to `<runs>/handoff-backup-<run_id>`. The host is `--host`, else the one in `<root>/pids`, else the one an earlier attempt recorded, else 127.0.0.1.
 
+HEAD may also be the early landing commit of this run (`resident_loop.py --land-on-adopt`): one parent, the run's base, with its `WB-Run:` and `WB-Candidate:` lines and exactly the tree of base + patch. S3 then does not apply the patch again, and S4 runs and counts the tests of that commit in a throwaway clone. Any other commit is refused with nothing changed.
+
 Steps: S1 checks; S2 `resident_setup.py --stop` (never forced); S3 `land.py apply` and S4 test count, S5 the two task commits, all in a temporary clone; S6 `--ff-only` to the result; S7 `land.py sync`, then the tests in the run directory; S8 `<runs>/next-start-<run_id>.sh`. Tests run through `handoff_count.py`, which requires the number discovered to equal the number run, above zero, and the same in the clone and in the run directory. Their counts are in `<runs>/handoff-logs/<run_id>.log`. **They run adopted code on the host with no added isolation.**
 
 Exit status: 0 done; 1 failed before the fast-forward, repository and run directory unchanged (the run may already be stopped); 2 failed after it: the run directory was restored from the backup and a new commit with the base tree added (history only grows); 3 `rollback_failed`: that recovery failed, and stderr lists the paths and the `unsync` command. The first stderr line starts with the error code. Backups and the record are never deleted.
@@ -371,15 +373,20 @@ The record has one JSON line per step start and end, each with the SHA-256 of th
 
 ## Keeping resident TUIs going round after round (`resident_loop.py`)
 
-Human-run on the host, from the LIVE copy. It gives E and V a fixed directory each; once the current run's draft is approved and exported, it runs `handoff_round.py`, runs the new start script and points both TUIs' env files at the new run. Adoption and draft approval stay with the human.
+Human-run on the host, from the LIVE copy. It gives E and V a fixed directory each; once the current run's draft is approved and exported, it runs `handoff_round.py`, runs the new start script and points both TUIs' env files at the new run. Adoption and draft approval stay with the human, or with a delegate under monitored delegation.
 
 ```sh
 python3 -B resident_loop.py init --resident DIR --root <root>     # once; prints DIR/E/run.sh and DIR/V/run.sh
-python3 -B resident_loop.py run --resident DIR --repo DIR --live DIR [--once] [--interval SECONDS]
+python3 -B resident_loop.py run --resident DIR --repo DIR --live DIR [--once] [--interval SECONDS] [--land-on-adopt] [--allow-delegate]
 python3 -B resident_loop.py reset --resident DIR                  # after fixing the cause of a failure_limit
 ```
 
-It never forces, replaces, re-lands or pushes anything. Usage, exit codes and limits: [docs/guides/resident-ev.md](docs/guides/resident-ev.md).
+Both flags are off by default:
+
+- `--land-on-adopt`: once the run is adopted, land its patch on `--repo` as one local commit (`land.py apply`), before the draft is approved. **The adopted code then runs on the host with no added isolation.** The commit stays if the draft is rejected; `land.py rollback` undoes it.
+- `--allow-delegate`: a delegate's adoption or approval counts like yours. Alone it never lands early. A policy adoption triggers nothing when either flag is on.
+
+A decision or export that does not allow the next round is printed and recorded with a reason code; it is not a failure. It never forces, replaces, re-lands or pushes anything. Usage, exit codes and limits: [docs/guides/resident-ev.md](docs/guides/resident-ev.md).
 
 ## Congress 旁观（`congress_watch.py`）
 
@@ -413,6 +420,7 @@ python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledg
 - `wrapup.py`: human-run `show` / `export` of a wrap-up's next-task draft (read-only on the ledger); the server reuses its export on approval.
 - `land.py`: human-run `apply` / `rollback` of an adopted patch as a local commit (read-only on the ledger), and `sync` / `unsync` of HEAD's `workbench/` to a run directory, with backup.
 - `handoff_round.py`: human-run hand-over from an adopted run with an approved draft to a ready start script.
+- `landing.py`: recognises the early landing commit, for `handoff_round.py` and `resident_loop.py`.
 - `resident_loop.py`: human-run `init` / `run` / `reset` that hands an approved run over, starts the next one and switches the resident TUIs to it.
 - `envfile.py`: reads the `KEY=VALUE` env files used by `wb` and `resident_loop.py`; parsed, never executed.
 - `handoff_count.py`: runs the tests for `handoff_round.py` and notes the discovered and run counts.
