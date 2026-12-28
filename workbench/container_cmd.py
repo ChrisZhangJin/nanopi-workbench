@@ -134,7 +134,8 @@ class Plan:
         dirs = [os.path.join(self.root, *p) for p in (("V",), ("container", "V"))]
         files = [os.path.join(self.root, *p) for p in (("ledger.sqlite",), ("env", "V.env"), ("observer.token",))]
         files += [p for p in dict.fromkeys((self.sock, DOCKER_SOCK)) if _is_socket(p) or not os.path.exists(p)]
-        masked = [*self.private_dirs(), self.dot]
+        private = self.private_dirs()
+        masked = [*private, self.dot]
         parents = [os.path.dirname(self.here), os.path.dirname(_real(self.here))]
 
         def refuse(source, real, protected):
@@ -150,7 +151,7 @@ class Plan:
                     refuse(source, real, f"the workspace {parent}")
         if config:  # copied, not mounted: only what it leads to counts
             real = _real(config)
-            for protected in [*dirs, *files]:
+            for protected in [*dirs, *files, *private]:
                 if _within(real, _real(protected)):
                     refuse(config, real, protected)
 

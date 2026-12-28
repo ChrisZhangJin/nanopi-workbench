@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
 import congress_watch
+import fulltests
 import render
 import runner_code
 from codetask import PROTECTED_PATHS, PatchError, PolicyError
@@ -1478,6 +1479,12 @@ class Ledger:
                     raise WBError(400, "suites must have exactly public and holdout")
                 if len(json.dumps(payload)) > 64 * 1024:
                     raise WBError(400, "evidence exceeds 64 KiB")
+                if "full_tests" in payload:  # information only: checked here, never judged
+                    try:
+                        fulltests.check(payload["full_tests"], cand["sha256"], spec["sha256"],
+                                        payload.get("isolation"))
+                    except fulltests.FullTestsError as e:
+                        raise WBError(400, f"full_tests is not valid: {e}")
                 return payload, public, private
             if target == "verdict":
                 if payload.get("verdict") not in ("pass", "fail"):

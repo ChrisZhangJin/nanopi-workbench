@@ -258,7 +258,7 @@ class Scan:
         self.needles, self.since, self.excluded, self.role_dirs = needles, since, excluded, role_dirs
         self.kinds = len({kind for kind, _ in needles.entries})
         self.checked = self.older = 0
-        self.leaks, self.unchecked = [], []
+        self.leaks, self.unchecked, self.sockets = [], [], []
 
     def skip(self, path, why):
         self.unchecked.append({"path": path, "reason": why})
@@ -288,9 +288,12 @@ class Scan:
                     else:
                         self.older += 1
                 elif fresh:
-                    kind = ("fifo" if stat.S_ISFIFO(st.st_mode) else "socket" if stat.S_ISSOCK(st.st_mode)
-                            else "device" if stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode) else "special file")
-                    self.skip(path, kind)  # never opened
+                    if stat.S_ISSOCK(st.st_mode):
+                        self.sockets.append(path)  # has no content to read: listed, but not unchecked
+                    else:
+                        kind = ("fifo" if stat.S_ISFIFO(st.st_mode) else "device" if stat.S_ISBLK(st.st_mode)
+                                or stat.S_ISCHR(st.st_mode) else "special file")
+                        self.skip(path, kind)  # never opened
                     self.name_leak(path)
                 else:
                     self.older += 1
@@ -377,5 +380,6 @@ def check(request, fail, private, public):
               "checked_files": scan.checked, "older_files": scan.older,
               "seconds": round(time.monotonic() - started, 3),
               "leaks": sorted(scan.leaks, key=lambda x: x["path"]),
-              "unchecked": sorted(scan.unchecked, key=lambda x: x["path"])}
+              "unchecked": sorted(scan.unchecked, key=lambda x: x["path"]),
+              "sockets": sorted(scan.sockets)}
     return report, code

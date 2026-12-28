@@ -138,7 +138,8 @@ All symlinks are resolved first. E is refused if one of its mount sources equals
 socket, or if it equals or contains the parent directory of `workbench/`. A source other than `workbench/` itself may
 not lead to a masked directory either. So a `ROOT` below `/tmp` or inside `workbench/` gives no E command; V is
 still generated. `WB_CONTAINER_CONFIG_E` may not lead to V's directories, the ledger, V's env file, the observer token
-or the docker socket.
+or the docker socket, nor into any existing `fixtures/*/acceptance/private` directory; a refused file is neither read
+nor copied.
 
 ### Config files
 

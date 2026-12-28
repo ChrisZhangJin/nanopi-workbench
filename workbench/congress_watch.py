@@ -9,6 +9,7 @@ Usage: python3 -B congress_watch.py bills [--congress DIR]
 Run by the human on the host. The Congress directory and the ledgers are only read (the ledger never through Ledger,
 which migrates tables); congress.py is never run. Only `check` writes, and only by appending to its own record.
 The server also reads through this module: run_view serves GET /ui/runs/<id>/congress, and never runs `check`.
+Two conditions are judged from the runner's full_tests evidence (fulltests.py), which is validated again here.
 The formats are settled in the docstring of the public acceptance of this module. On failure stdout is empty, stderr
 starts with an error code and the exit status is 1.
 """
@@ -17,6 +18,7 @@ sys.dont_write_bytecode = True
 from contextlib import contextmanager
 from urllib.parse import quote
 
+import fulltests
 from codetask import is_protected_path, patch_paths
 
 MET, UNMET, MISSING = "满足", "不满足", "缺失"
@@ -24,6 +26,7 @@ ZEROS = "0" * 64
 B3_V2 = "6c37ec8e31b2d2d0acbf1447de51279e0832ecc602fbd951ac4034512cdbeb89"
 B5_V2 = "6aea26b4711a47ab4ead3ceb48b9908ee4160df87d50f79c4a14abb311724ba0"
 OUTCOMES = ("一致", "不一致", "由人决定", "尚未决定")
+ID_LIMIT = 20  # ids listed in a reason before the list is shortened
 DECISIONS = {"adopted": "采纳", "rejected": "驳回", "decision_rejected": "驳回"}
 
 
@@ -182,7 +185,8 @@ def read_run(db, run_id):
 
 
 def current_candidate(ledger, run_id):
-    """The candidate awaiting the human's decision: its sha256, evidence id and touched paths."""
+    """The candidate awaiting the human's decision: its sha256, base, evidence id and touched paths, and the runner's
+    evidence for it as (evidence id, payload) in ledger order: evidence_ready and reruns, not notes."""
     with open_ledger(ledger) as db:
         run = read_run(db, run_id)
     if run is None:
@@ -201,7 +205,10 @@ def current_candidate(ledger, run_id):
         paths = patch_paths(payload.get("patch"))
     except ValueError:  # PatchError; its message could quote the patch
         raise WatchError("source_not_found", f"run {run_id} has no readable candidate patch")
-    return {"sha256": sha, "evidence": f"{run_id}/ev/{seq}", "paths": paths}
+    pieces = [(f"{run_id}/ev/{s}", p) for s, kind, actor, p in events if s > seq and actor == "runner" and (
+        kind == "evidence_ready" or kind == "supplement_ready" and p.get("mode") == "rerun")]
+    return {"sha256": sha, "base_sha256": payload.get("base_sha256"), "evidence": f"{run_id}/ev/{seq}",
+            "paths": paths, "pieces": pieces}
 
 
 # ---- checks, bound to the sha256 of a bill's text and a condition number
@@ -213,7 +220,84 @@ def user_exclusive(candidate):
     return MISSING, "补丁未触及受保护路径，这不能证明事项不属于用户专属事项", []
 
 
-CHECKS = {(B3_V2, 2): user_exclusive}
+def full_tests_problem(candidate, payload):
+    """Why one piece of evidence cannot be used, or None. Validated again: the ledger may have been written without
+    the server's checks."""
+    if payload.get("candidate_sha256") != candidate["sha256"]:
+        return "证据属于另一个候选"
+    if "base_sha256" in payload and payload["base_sha256"] != candidate["base_sha256"]:
+        return "证据的基线不是该候选的基线"
+    if "full_tests" not in payload:
+        return "证据没有全套测试对比（full_tests）"
+    try:
+        full = fulltests.check(payload["full_tests"], candidate["sha256"], candidate["base_sha256"],
+                               payload.get("isolation"))
+    except fulltests.FullTestsError as e:
+        code = str(e)
+        why = {"candidate_sha256": "属于另一个候选", "base_sha256": "基线不是该候选的基线",
+               "comparison": "对比与按结果重算的不一致", "isolation": "隔离设置与证据的不一致"}.get(
+                   code, "哈希与内容不符" if code.endswith("sha256") else "格式不正确")
+        return f"full_tests 未通过重新校验：{why}（{code}）"
+    if not full["complete"]:
+        return "全套测试对比不完整：" + "，".join(f"{x['side']} {x['reason']}" for x in full["incomplete"])
+    return None
+
+
+def from_full_tests(judge_one):
+    """A check that applies judge_one(full_tests) -> (result, reason) to all evidence of the candidate. It cites the
+    evidence only when every piece is usable and all give the same result."""
+    def check(candidate):
+        pieces = candidate["pieces"]
+        if not pieces:
+            return MISSING, "当前候选没有 runner 的证据", []
+        ids = [i for i, _ in pieces]
+        problems = [(i, why) for i, p in pieces if (why := full_tests_problem(candidate, p))]
+        if problems:
+            return MISSING, visible("；".join(f"{i}：{why}" for i, why in problems)), []
+        judged = [judge_one(p["full_tests"]) for _, p in pieces]
+        results, reasons = {r for r, _ in judged}, [why for _, why in judged]
+        if len(results) > 1:
+            return MISSING, visible("多份证据的结果不一致：" + "；".join(
+                f"{i} {r}（{why}）" for i, (r, why) in zip(ids, judged))), []
+        if len(set(reasons)) > 1:
+            reasons = ["；".join(f"{i}：{why}" for i, why in zip(ids, reasons))]
+        return judged[0][0], visible(reasons[0]), ids
+    return check
+
+
+def counted(label, ids):
+    """The label, the total and the ids, at most ID_LIMIT of them."""
+    text = f"{label} {len(ids)} 项"
+    if ids:
+        text += "：" + "、".join(ids[:ID_LIMIT])
+    if len(ids) > ID_LIMIT:
+        text += f" 等，共 {len(ids)} 项，仅列前 {ID_LIMIT} 项"
+    return text
+
+
+def no_regression(full):
+    c = full["comparison"]
+    unmet = c["new_failure"] or c["changed_failure"] or c["missing_or_skipped"]
+    return UNMET if unmet else MET, "；".join((
+        f"新增失败 {len(c['new_failure'])} 项", f"表现改变 {len(c['changed_failure'])} 项",
+        counted("缺失或跳过", c["missing_or_skipped"]), counted("两侧相同的失败", c["same_failure"]),
+        f"基线未运行 {len(c['baseline_not_run'])} 个测试", f"候选未运行 {len(c['candidate_not_run'])} 个测试"))
+
+
+def clean_baseline(full):
+    letters = [pair[0] for names in full["results"]["tests"].values() for pair in names.values() if pair[0] != "-"]
+    bad, fixtures = sum(x not in "PX" for x in letters), len(full["results"]["fixtures"]["baseline"])
+    if not bad and not fixtures:
+        return MET, (f"基线的 {len(letters)} 个测试全部通过或为预期失败，没有夹具失败" if letters
+                     else "基线有 0 个测试，没有夹具失败")
+    found = (f"基线有 {bad} 个测试失败、出错、意外通过、跳过或未运行" if letters else "基线有 0 个测试")
+    if fixtures:
+        found += f"，另有 {fixtures} 个夹具失败"
+    return MISSING, f"应交用户：{found}；账本中没有用户裁定的记录"
+
+
+CHECKS = {(B3_V2, 2): user_exclusive, (B3_V2, 5): from_full_tests(no_regression),
+          (B5_V2, 2): from_full_tests(clean_baseline)}
 KNOWN_TEXTS = (B3_V2, B5_V2)
 
 

@@ -5,8 +5,11 @@ and holdout unittest suites inside a locked-down docker container. Candidate cod
 Used by worker.py (role runner) for runs with kind "code". It reads only through `wb` data (run view, /repo,
 timeline) handed in by the worker. If docker (or the local image) is unavailable, evidence is posted with
 status "inconclusive" and nothing is executed.
+
+After the suites the repository's own tests run once on the base and once on the candidate (evidence key full_tests,
+see fulltests.py). That comparison is information only: it changes neither the status nor the verdict.
 """
-import hashlib, json, os, re, shutil, subprocess, tempfile, time, uuid
+import base64, hashlib, json, os, re, shutil, subprocess, tempfile, time, uuid, zlib
 import codetask
 
 RUNNER_VERSION = "runner_code/1"
@@ -22,6 +25,8 @@ CLEANUP_BUDGET_S = 20
 CLEANUP_PAUSE_S = 0.2  # between two `docker rm -f` attempts
 TAIL_BYTES = 2000
 OUTPUT_CAP = 1024 * 1024  # bytes of container output kept for hashing
+EVIDENCE_CAP = 64 * 1024  # len(json.dumps(evidence)) the server accepts
+PROBE_CAP = 32 * 1024 * 1024  # one unpacked record of the full-test probe
 LIMITS = {"cpus": "4", "memory": "256m", "pids": "64"}
 # per-process, keyed by the inputs: one collected count per suite (docker), or the whole discover() record (static)
 _DISCOVERY_CACHE = {}
@@ -279,6 +284,339 @@ def isolation(runner=None, timeout=TIMEOUT_S):
             "timeout_s": timeout, "mounts": {"/work/repo": "ro", "/work/tests": "ro"}}
 
 
+# Runs all tests of the directories in argv, once. Three records go to the original stdout, everything the tests
+# print goes to /dev/null: START, LIST (all ids, before any test runs), RESULT. A test may leave things patched, so
+# whatever is needed while tests run is bound beforehand. Must not contain the container paths of the mounts.
+PROBE_CODE = r'''
+import ast, base64, hashlib, json, os, re, sys, tempfile, unittest, warnings, zlib
+from unittest.util import strclass
+
+if os.getpid() == 1:  # nobody else reaps orphans in the container, and zombies count towards its pids limit
+    try:
+        child = os.fork()
+    except OSError:
+        child = 0  # go on without a reaper
+    if child:
+        os.closerange(0, 3)
+        pid = 0
+        while pid != child:
+            pid, status = os.wait()
+        status = os.waitstatus_to_exitcode(status)
+        os._exit(status if status >= 0 else 128 - status)
+
+getpid, write, leave, sha256, dumps = os.getpid, os.write, os._exit, hashlib.sha256, json.dumps
+PID, OUT, DIRS = getpid(), os.dup(1), sys.argv[1:]
+del sys.argv[1:]
+null = os.open(os.devnull, os.O_WRONLY)
+os.dup2(null, 1)
+os.dup2(null, 2)
+
+
+def emit(tag, value):
+    data = f"\nWB_FULL_{tag} ".encode() + base64.b64encode(zlib.compress(dumps(value).encode())) + b"\n"
+    while data and getpid() == PID:  # a forked child that comes back here stays silent
+        data = data[write(OUT, data):]
+
+
+# what may stand before a word: also an escaped newline, as in the repr of some output
+START, WORD = r"(?:(?<![\w.-])|(?<=\\[nrt]))", r"(?:(?<!\w)|(?<=\\[nrt]))"
+END = r"/\s'\"`:,;()\[\]{}<>|\\"  # ends a path component inside a message
+RULES = [(re.compile(a, re.A), b) for a, b in (
+    (f"({START}{re.escape(tempfile.gettempdir().rstrip('/'))}/[^{END}]*?)[a-z0-9_]{{8}}(?=\\.|[{END}]|$)",
+     r"\1<random>"),
+    (START + r"(127\.0\.0\.1:|localhost:|\[::1\]:)[0-9]+", r"\1<port>"),
+    (WORD + r"(port(?:: |[ :=]))[0-9]+", r"\1<port>"),
+    (WORD + r"0x[0-9a-fA-F]+", "<address>"),
+    (r"(?:(?<![\w.])|(?<=\\[nrt]))[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?(?= ?(?:seconds|second|sec|ms|s)\b)", "<time>"))]
+LINE = re.compile(r" \(detected at line [0-9]+\)| on line [0-9]+")
+
+
+def normal(text):
+    for pattern, new in RULES:
+        text = pattern.sub(new, text)
+    return text
+
+
+def problem(exc, where=""):
+    """(TYPE, normalized 'TYPE: message', normalized subTest description)"""
+    kind = re.sub("[^A-Za-z0-9_]", "_", type(exc).__name__)[:100] or "_"
+    try:
+        msg = getattr(exc, "msg", None) if isinstance(exc, SyntaxError) else None
+        msg = LINE.sub("", msg) if isinstance(msg, str) else str(exc)
+    except Exception:
+        msg = "<no message>"
+    return kind, normal(f"{kind}: {msg}"), normal(where)
+
+
+def summary(problems):
+    """[TYPE, DIGEST]: of the text of one problem without a subTest description, else of all texts and descriptions"""
+    text = problems[0][1] if len(problems) == 1 and not problems[0][2] else repr([p[1:] for p in problems])
+    return [problems[0][0], sha256(text.encode("utf-8", "surrogatepass")).hexdigest()]
+
+
+def walk(suite):
+    try:
+        tests = iter(suite)
+    except TypeError:
+        return [suite]
+    return [t for s in tests for t in walk(s)]
+
+
+class Loader(unittest.TestLoader):
+    def __init__(self):
+        super().__init__()
+        self.origin, self.failed, self.kept = {}, {}, []
+
+    def _get_module_from_name(self, name):
+        try:
+            return super()._get_module_from_name(name)
+        except unittest.SkipTest:
+            raise
+        except BaseException as e:  # unittest keeps it only as text with a traceback
+            self.failed[name] = problem(e)
+            raise
+
+    def loadTestsFromModule(self, module, *, pattern=None):
+        suite = super().loadTestsFromModule(module, pattern=pattern)
+        for t in walk(suite):
+            self.kept.append(t)  # keeps id(t) unique
+            self.origin.setdefault(id(t), module.__name__)
+        return suite
+
+
+def source_ids(top, name):
+    """test* methods in the source of a module, or of a package and the test modules below it"""
+    base, found = os.path.join(top, *name.split(".")), set()
+    files = [(name, base + ".py")]
+    if os.path.isdir(base):
+        files = [(name, os.path.join(base, "__init__.py"))]
+        for d, dirs, names in os.walk(base):
+            dirs[:] = [n for n in dirs if os.path.isfile(os.path.join(d, n, "__init__.py"))]
+            files += [(os.path.relpath(os.path.join(d, n[:-3]), top).replace(os.sep, "."), os.path.join(d, n))
+                      for n in names if n.startswith("test") and n.endswith(".py")]
+    for module, path in files:
+        try:
+            with open(path, "rb") as f:
+                tree = ast.parse(f.read())
+        except Exception:
+            continue
+        found.update(f"{module}.{c.name}.{m.name}" for c in tree.body if isinstance(c, ast.ClassDef) for m in c.body
+                     if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test"))
+    return sorted(found)
+
+
+class Result(unittest.TestResult):
+    def __init__(self, ids):
+        super().__init__()
+        self.ids, self.letters, self.problems, self.fixtures, self.unrun = ids, {}, {}, {}, {}
+
+    def key(self, test):
+        test = getattr(test, "test_case", test)  # a _SubTest
+        return self.ids.get(id(test)) or test.id()
+
+    def bad(self, test, letter, exc, where=""):
+        if type(test).__name__ == "_ErrorHolder":
+            self.unrun.setdefault(test.description, "N")
+            self.fixtures.setdefault(test.description, []).append(problem(exc))
+        elif type(test).__module__ != "unittest.loader":  # else a failed import, listed as such
+            self.problems.setdefault(self.key(test), []).append((letter, problem(exc, where)))
+
+    def addError(self, test, err):
+        self.bad(test, "E", err[1])
+
+    def addFailure(self, test, err):
+        self.bad(test, "F", err[1])
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            try:
+                where = subtest._subDescription()
+            except Exception:
+                where = "<no description>"
+            self.bad(test, "F" if issubclass(err[0], test.failureException) else "E", err[1], where)
+
+    def addSkip(self, test, reason):
+        if type(test).__name__ == "_ErrorHolder":
+            self.unrun.setdefault(test.description, "S")
+        elif type(test).__module__ != "unittest.loader":
+            self.letters[self.key(test)] = "S"
+
+    def addSuccess(self, test):
+        self.letters[self.key(test)] = "P"
+
+    def addExpectedFailure(self, test, err):
+        self.letters[self.key(test)] = "X"
+
+    def addUnexpectedSuccess(self, test):
+        self.letters[self.key(test)] = "U"
+
+    def outcomes(self, tests):
+        out = {i: [letter] for i, letter in self.letters.items()}
+        for i, letter in self.letters.items():
+            if letter == "U":
+                out[i] += summary([("UnexpectedSuccess", "UnexpectedSuccess: ", "")])
+        for i, found in self.problems.items():
+            out[i] = ["E" if any(letter == "E" for letter, _ in found) else "F", *summary([p for _, p in found])]
+        for t in tests:
+            letter = (self.unrun.get(f"setUpModule ({type(t).__module__})")
+                      or self.unrun.get(f"setUpClass ({strclass(type(t))})")
+                      # unittest passes over a skipped class whose base class failed in setUpClass
+                      or ("S" if getattr(type(t), "__unittest_skip__", False) else None))
+            if letter:
+                out.setdefault(self.ids[id(t)], [letter])
+        return out
+
+
+def main():
+    emit("START", None)
+    suites, tests, ids, modules, lost = [], [], {}, {}, False
+    entry = lambda name: modules.setdefault(name, {"ids": [], "source": [], "unrun": None, "error": None})
+    for top in filter(os.path.isdir, DIRS):
+        loader, errors, before = Loader(), {}, set(modules)
+        try:
+            suites.append(loader.discover(top, pattern="test*.py", top_level_dir=top))
+        except Exception:  # such as one module name in two directories
+            lost = True
+            break
+        for t in walk(suites[-1]):
+            name = loader.origin.get(id(t), type(t).__module__)
+            if type(t).__module__ != "unittest.loader":
+                tests.append(t)
+                ids[id(t)] = i = str(t.id())
+                entry(name)["ids"].append(i)
+                lost |= not all(i.rpartition(".")[::2])
+            elif type(t).__name__ == "ModuleSkipped":
+                entry(t._testMethodName).update(unrun="S", source=source_ids(top, t._testMethodName))
+            else:  # _FailedTest: the import, or load_tests, or a name that load_tests asked for
+                found = loader.failed.get(t._testMethodName)
+                if found:
+                    name = t._testMethodName
+                else:
+                    name, found = loader.origin.get(id(t), t._testMethodName), problem(t._exception)
+                    if "\nTraceback (most recent call last):\n" in str(t._exception):
+                        found = (found[0], normal(str(t._exception).strip().rpartition("\n")[2]), "")
+                errors.setdefault(name, []).append(found)
+        for name, found in errors.items():
+            entry(name).update(unrun="N", error=summary(found), source=source_ids(top, name))
+        lost |= any(name in before for name in {*loader.origin.values(), *errors})
+    lost |= len(set(ids.values())) != len(tests)
+    emit("LIST", {"modules": modules, "lost": lost})
+    if not lost:
+        result = Result(ids)
+        warnings.simplefilter("default")  # as python -m unittest does
+        unittest.TestSuite(suites).run(result)
+        fixtures = {name: summary(found) for name, found in result.fixtures.items()}
+        emit("RESULT", {"tests": result.outcomes(tests), "fixtures": fixtures})
+
+
+code = 1
+try:
+    main()
+    code = 0
+finally:
+    leave(code)  # not sys.exit: a thread left behind by a test must not keep the process alive
+'''
+_RECORD = re.compile(rb"^WB_FULL_(START|LIST|RESULT) ([A-Za-z0-9+/=]+)$", re.M)
+
+
+def _unpack(data):
+    z = zlib.decompressobj()
+    text = z.decompress(base64.b64decode(data, validate=True), PROBE_CAP)
+    if not z.eof:
+        raise ValueError("record is cut off or too long")
+    return json.loads(text)
+
+
+def _probe(repo_dir, tests_dir, timeout, runner):
+    """Run the repository's own tests once: (listing, result), or the reason (a str) why there is no result."""
+    dirs = ["/work/repo" if d == "." else f"/work/repo/{d}" for d in settings(runner)["python_path"]]
+    name = f"wb-full-{uuid.uuid4().hex[:12]}"
+    try:
+        out, _, timed_out, _ = run_container(
+            docker_argv(name, repo_dir, tests_dir, command=["python", "-c", PROBE_CODE, *dirs], runner=runner),
+            name, timeout)
+        if timed_out:
+            return "timeout"
+        records = {tag.decode(): _unpack(data) for tag, data in _RECORD.findall(out)}
+        if "START" not in records:
+            return "no_results"
+        if "LIST" in records and records["LIST"]["lost"]:
+            return "unaccounted"
+        if "RESULT" not in records:
+            return "exit"
+        modules = records["LIST"]["modules"]
+        if not any(m["ids"] or m["unrun"] for m in modules.values()):
+            return "no_tests"
+        return modules, records["RESULT"]
+    except Exception:  # docker cannot be started, or the output is not what the probe writes
+        return "no_results"
+
+
+def _side(own, other):
+    """({id: [letter] or [letter, TYPE, DIGEST]}, {fixture: [TYPE, DIGEST]}) of one side, or a reason. A module that
+    was not loaded takes its ids from its source and from the other side."""
+    if isinstance(own, str):
+        return own
+    modules, result = own
+    others = {} if isinstance(other, str) else other[0]
+    listed = [i for m in modules.values() for i in m["ids"]]
+    tests = dict(result["tests"])
+    if set(listed) != set(tests):
+        return "unaccounted"
+    for name, m in modules.items():
+        if m["unrun"]:
+            for i in m["source"] + [i for n, o in others.items() if n == name or n.startswith(name + ".")
+                                    for i in o["ids"]]:
+                tests.setdefault(i, [m["unrun"]])
+    errors = {f"import ({name})": m["error"] for name, m in modules.items() if m["error"]}
+    return (tests, {**result["fixtures"], **errors}) if tests else "no_tests"
+
+
+def _full_results(sides):
+    """fulltests results from the two (tests, fixtures) pairs."""
+    import fulltests
+    results = {"tests": {}, "failures": {}, "fixtures": {}}
+    for n, (side, (tests, fixtures)) in enumerate(zip(fulltests.SIDES, sides)):
+        results["fixtures"][side] = fixtures
+        results["failures"][side] = {i: value for i, (_, *value) in tests.items() if value}
+        for i, (letter, *_) in tests.items():
+            prefix, _, name = i.rpartition(".")
+            pair = results["tests"].setdefault(prefix, {}).get(name, "--")
+            results["tests"][prefix][name] = letter + pair[1] if n == 0 else pair[0] + letter
+    return results
+
+
+def with_full_tests(ev, repo, exec_paths, repo_dir, timeout, runner=None):
+    """ev plus full_tests: the repository's own tests on the untouched base, then on the patched repo_dir. Whatever
+    goes wrong makes full_tests incomplete; it never raises and leaves the rest of ev alone."""
+    import fulltests  # here, not at the top: wb-start.sh needs only this module's settings
+
+    def build(*incomplete, results=None):
+        return fulltests.build(ev["candidate_sha256"], ev["base_sha256"], ev["isolation"], results, incomplete)
+
+    full, work = None, None
+    try:
+        # laid out like evaluate()'s own directory, so that paths in messages differ in the random part only
+        work = tempfile.mkdtemp(prefix="wb-runner-")
+        os.chmod(work, 0o755)
+        base_dir, tests_dir = os.path.join(work, "repo"), os.path.join(work, "tests-full")
+        codetask.materialize(repo["files"], base_dir, exec_paths=exec_paths)
+        codetask.materialize({}, tests_dir)
+        sides = [_probe(d, tests_dir, timeout, runner) for d in (base_dir, repo_dir)]
+        sides = [_side(sides[0], sides[1]), _side(sides[1], sides[0])]
+        failed = [(side, s) for side, s in zip(fulltests.SIDES, sides) if isinstance(s, str)]
+        full = build(*failed) if failed else build(results=_full_results(sides))
+        fulltests.check(full, ev["candidate_sha256"], ev["base_sha256"], ev["isolation"])
+    except Exception:
+        full = build(("both", "no_results"))
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+    if len(json.dumps({**ev, "full_tests": full})) > EVIDENCE_CAP:
+        full = build(("both", "too_large"))
+    return {**ev, "full_tests": full}
+
+
 def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
     """Build the evidence_ready payload for one candidate. run: runner's run view (includes private)."""
     acc = run["acceptance"]
@@ -336,8 +674,10 @@ def evaluate(run, repo, candidate, timeout=TIMEOUT_S, available=None):
         if empty:  # a suite that ran no tests proves nothing, whatever its exit code
             for n in empty:
                 suites[n]["reason"] = "no tests ran"
-            return {**ev, "status": "inconclusive", "reason": "no tests ran", "suites": suites}
-        return {**ev, "status": status, "suites": suites}
+            ev.update(status="inconclusive", reason="no tests ran")
+        else:
+            ev["status"] = status
+        return with_full_tests({**ev, "suites": suites}, repo, exec_paths, repo_dir, timeout, runner)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
