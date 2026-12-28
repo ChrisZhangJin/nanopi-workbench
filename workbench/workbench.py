@@ -4,11 +4,12 @@
 The server never launches or pushes to agents. Clients pull GET /inbox, act, then POST /ack.
 Usage: WB_ADMIN_TOKEN=... python3 workbench.py <db_path> [port]   (port 0 = ephemeral; printed on stdout)
 """
-import contextlib, hashlib, hmac, json, os, re, shlex, sqlite3, sys, threading, time, uuid
+import contextlib, hashlib, hmac, json, math, os, re, shlex, sqlite3, sys, threading, time, uuid
 from urllib.parse import parse_qs, urlsplit, quote
 from urllib.request import build_opener, HTTPRedirectHandler
 import codetask
 import congress_watch
+import delegation
 import fulltests
 import render
 import runner_code
@@ -31,6 +32,9 @@ WATCH_SCOPES = {"read_inbox_summary"}
 # observer token (one per run, for the human-facing dashboard): read-only; reveal_private is the ONLY way to
 # get private/holdout content, and only when the request explicitly asks ?reveal=1 (dashboard endpoints).
 OBSERVER_SCOPES = {"read_public", "reveal_private"}
+# the roles of monitored delegation (tokens.kind "delegation"): no scopes, 403 on every route that is not theirs
+DELEGATION_ROLES = ("delegate", "senator")
+DELEGATION_POSTS = ("/delegate/decide", "/senate/opinion", "/senate/failure")
 # transition -> (states it may start from, role allowed, scope required)
 RULES = {
     "acceptance_frozen": (("new",), "V", "freeze_acceptance"),
@@ -52,6 +56,8 @@ RERUN_LIMIT = 3  # per candidate
 HUMAN_GATES = ("v_relay",)
 RELAY_SCOPE = "relay_human_decision"
 RELAY_LABEL = "由 V 转述的人工决定（服务器无法核实是否出自本人）"
+DELEGATE_LABEL = "代理人决定（经监控审查）"
+DELEGATE_ZH = "代理人（经监控审查）"
 # post-adoption wrap-up (flywheel-v3): V's work item kinds and the unfinished states each one covers
 WRAPUP_ITEMS = {"wrapup": ("record", "draft"), "wrapup_approval": ("awaiting_approval",)}
 WRAPUP_OPEN = ("record", "draft", "awaiting_approval")
@@ -216,6 +222,12 @@ CREATE TRIGGER IF NOT EXISTS stage_events_no_update BEFORE UPDATE ON stage_event
   BEGIN SELECT RAISE(ABORT, 'stage_events is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS stage_events_no_delete BEFORE DELETE ON stage_events
   BEGIN SELECT RAISE(ABORT, 'stage_events is append-only'); END;
+CREATE TABLE IF NOT EXISTS delegation_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+  review_id INTEGER, kind TEXT NOT NULL, payload TEXT NOT NULL, at REAL NOT NULL);
+CREATE TRIGGER IF NOT EXISTS delegation_events_no_update BEFORE UPDATE ON delegation_events
+  BEGIN SELECT RAISE(ABORT, 'delegation_events is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS delegation_events_no_delete BEFORE DELETE ON delegation_events
+  BEGIN SELECT RAISE(ABORT, 'delegation_events is append-only'); END;
 """
 # what E and V may name a stage (wb stage); timing.py keeps the same list, in this order
 STAGE_NAMES = ("读代码", "写测试", "参考实现", "写实现", "跑测试", "返工", "泄漏检查", "其他")
@@ -520,7 +532,7 @@ def _content_sources(detail, shared, attempts):
     for d in detail.get("decisions", []):
         n = attempts.get(d["seq"])
         per_round(14, n, "decision:reason", "markdown", d["reason"])
-        per_round(15, n, "decision:human_reply", "text", d["human_reply"])
+        per_round(15, n, "decision:human_reply", "text", d.get("human_reply"))  # a delegate's decision has none
     for i, t in enumerate(shared["tickets"]):
         add(16, i, f"ticket:{t['id']}:body", "rounds", "markdown", t["body"], t.get("attempt"))
         for j, h in enumerate(t["history"]):
@@ -531,8 +543,9 @@ def _content_sources(detail, shared, attempts):
 
 
 class Ledger:
-    def __init__(self, path, admin_token="", notifications=False):
+    def __init__(self, path, admin_token="", notifications=False, delegation_table=""):
         self.notifications = notifications
+        self.delegation_table = delegation_table  # absolute path of the user's table; "" = delegation not enabled
         self.admin_token = admin_token
         self.path = os.path.abspath(path)  # for handoff.read_source and the commands handed to the human
         self.db = sqlite3.connect(path, check_same_thread=False)
@@ -576,10 +589,11 @@ class Ledger:
     def close(self):
         self.db.close()
 
-    def _auth(self, token, watch_ok=False, mutating=False):
+    def _auth(self, token, watch_ok=False, mutating=False, delegation_ok=False):
         """Map a run-scoped token to (run, role, scopes). The server decides the actor, never the caller.
         Watch tokens are refused everywhere except the inbox summary (watch_ok=True). Observer tokens are
-        read-only: refused on every mutating route (all POSTs and GET /next)."""
+        read-only: refused on every mutating route (all POSTs and GET /next). Delegate and senator tokens are refused
+        unless delegation_ok; their own routes use _delegation_run instead."""
         r = self.db.execute("SELECT run_id, role, kind FROM tokens WHERE token=?", (token or "",)).fetchone()
         if r is None:
             raise WBError(401, "invalid or missing token")
@@ -591,10 +605,33 @@ class Ledger:
             if mutating:
                 raise WBError(403, "observer token is read-only")
             return r["run_id"], "observer", OBSERVER_SCOPES
+        if r["kind"] == "delegation":
+            if not delegation_ok:
+                self._delegation_refuse()
+            return r["run_id"], r["role"], set()
         scopes = SCOPES[r["role"]]
         if r["role"] == "V" and self._row(r["run_id"])["human_gate"]:
             scopes = scopes | {RELAY_SCOPE}
         return r["run_id"], r["role"], scopes
+
+    @staticmethod
+    def _delegation_refuse():
+        raise WBError(403, "delegation_forbidden: 此 token 不能使用这个接口")
+
+    def _delegation_run(self, token, role):
+        """The run of a token of this role: 401 unknown, 403 any other token."""
+        r = self.db.execute("SELECT run_id, role, kind FROM tokens WHERE token=?", (token or "",)).fetchone()
+        if r is None and not ((token or "").isascii() and self._is_admin(token)):
+            raise WBError(401, "invalid or missing token")
+        if r is None or r["kind"] != "delegation" or r["role"] != role:
+            self._delegation_refuse()
+        return r["run_id"]
+
+    def fence(self, token):
+        """403 for a delegate or senator token, before an existing route looks at its request."""
+        with self.lock:
+            if self.db.execute("SELECT 1 FROM tokens WHERE token=? AND kind='delegation'", (token or "",)).fetchone():
+                self._delegation_refuse()
 
     def _row(self, run):
         return self.db.execute("SELECT * FROM runs WHERE id=?", (run,)).fetchone()
@@ -761,6 +798,8 @@ class Ledger:
         tokens = {role: uuid.uuid4().hex for role in ROLES}
         watch = {role: uuid.uuid4().hex for role in ROLES if role != "human"}
         observer = uuid.uuid4().hex
+        extra = ({role: uuid.uuid4().hex for role in DELEGATION_ROLES}
+                 if self.delegation_table and kind == "code" and human_gate == "v_relay" else {})
         with self.lock:
             try:
                 self.db.execute("INSERT INTO runs(id,task,state,max_candidates,created,kind,spec,workflow,human_gate,"
@@ -775,7 +814,8 @@ class Ledger:
                     self.db.execute("INSERT INTO ticket_events(run_id,ticket_id,op,actor,payload,at) "
                                     "VALUES(?,?,?,?,?,?)", (run, uuid.uuid4().hex[:12], "create", issue["author"],
                                                             json.dumps(fields, sort_keys=True), time.time()))
-                for kind, toks in (("role", tokens), ("watch", watch), ("observer", {"observer": observer})):
+                for kind, toks in (("role", tokens), ("watch", watch), ("observer", {"observer": observer}),
+                                   ("delegation", extra)):
                     for role, tok in toks.items():
                         self.db.execute("INSERT INTO tokens(token,run_id,role,kind) VALUES(?,?,?,?)",
                                         (tok, run, role, kind))
@@ -788,11 +828,12 @@ class Ledger:
             except Exception:
                 self.db.rollback()
                 raise
-        return {"run_id": run, "tokens": tokens, "watch_tokens": watch, "observer_token": observer}
+        return {"run_id": run, "tokens": tokens, "watch_tokens": watch, "observer_token": observer,
+                **{f"{role}_token": tok for role, tok in extra.items()}}
 
     def whoami(self, token):
         with self.lock:
-            run, role, scopes = self._auth(token)
+            run, role, scopes = self._auth(token, delegation_ok=True)
             return {"run_id": run, "role": role, "scopes": sorted(scopes)}
 
     def task(self, token):
@@ -1084,31 +1125,19 @@ class Ledger:
                     stored = {**stored, "policy": evaluation}
                     if evaluation["outcome"] == "adopted":
                         adopt = evaluation
-                self.db.execute("UPDATE runs SET state=?, candidates=?, acceptance_public=?, acceptance_private=? "
-                                "WHERE id=?", (state, cands, public, private, run))
-                event = event or state
-                seq = self._event(run, event, role, stored)
-                if target in ("human_decision", "supplement_evidence"):  # close the previous state's work item,
-                    self.db.execute(  # whatever key was used
-                        "UPDATE inbox SET acked=1 WHERE run_id=? AND info=0 AND ((role='V' AND kind IN "
-                        "('awaiting_decision','decision_deferred')) OR "
-                        "(role='runner' AND kind='supplement_requested'))", (run,))
-                self._route(run, event, seq)
-                adopted_seq = seq if event == "adopted" else None
+                self.db.execute("UPDATE runs SET candidates=?, acceptance_public=?, acceptance_private=? WHERE id=?",
+                                (cands, public, private, run))
+                if target == "human_decision":
+                    self._delegation_void(run)
+                seq = self._switch(run, row, state, event or state, role, stored,
+                                   closes=target in ("human_decision", "supplement_evidence"))
                 if adopt:  # recorded after awaiting_decision; no decision item and no handoff notice
                     state = "adopted"
                     cand = self._last_event(run, "candidate_ready")[1]
-                    self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run))
-                    adopted_seq = self._event(run, state, "policy", {
+                    self._switch(run, row, state, state, "policy", {
                         "decision": "adopt", "decided_by": "policy", "policy_sha256": adopt["sha256"],
                         "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
                         "evidence_seq": self._last_event(run, "evidence_ready")[0], "label": ADOPT_LABEL})
-                if adopted_seq and wf and json.loads(row["workflow"])["id"] == "flywheel-v3":
-                    cand = self._last_event(run, "candidate_ready")[1]
-                    self._wrap_event(run, "open", "record", {"adopted": {
-                        "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
-                        "evidence_seq": self._last_event(run, "evidence_ready")[0]}})
-                    self._wrap_item(run, "wrapup", adopted_seq)
                 if state in ("awaiting_decision", "decision_deferred") and row["human_gate"]:  # V's TUI, the human
                     self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)",
                                     (run, "V", seq, state))
@@ -1127,6 +1156,35 @@ class Ledger:
             except Exception:
                 self.db.rollback()
                 raise
+
+    def _switch(self, run, row, state, event, actor, payload, closes=False):
+        """Enter a state, whoever decided: event, inbox items and, on adoption in a flywheel-v3 run, the wrap-up. The
+        caller commits. Returns the seq of the event."""
+        self.db.execute("UPDATE runs SET state=? WHERE id=?", (state, run))
+        seq = self._event(run, event, actor, payload)
+        if closes:  # close the previous state's work item, whatever key was used
+            self.db.execute(
+                "UPDATE inbox SET acked=1 WHERE run_id=? AND info=0 AND ((role='V' AND kind IN "
+                "('awaiting_decision','decision_deferred')) OR "
+                "(role='runner' AND kind='supplement_requested'))", (run,))
+        self._route(run, event, seq)
+        if event == "adopted" and row["workflow"] is not None and json.loads(row["workflow"])["id"] == "flywheel-v3":
+            cand = self._last_event(run, "candidate_ready")[1]
+            self._wrap_event(run, "open", "record", {"adopted": {
+                "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+                "evidence_seq": self._last_event(run, "evidence_ready")[0]}})
+            self._wrap_item(run, "wrapup", seq)
+        return seq
+
+    @staticmethod
+    def _rejected_state(row):
+        return "decision_rejected" if row["candidates"] < row["max_candidates"] else "rejected"
+
+    def _adopt_problem(self, run):
+        """Why nobody may adopt the current candidate: supplement_failed, verdict_not_pass or None."""
+        if self._supplements(run, self._last_event(run, "candidate_ready")[0])[1] is False:
+            return "supplement_failed"
+        return None if self._last_event(run, "awaiting_decision")[1].get("verdict") == "pass" else "verdict_not_pass"
 
     def _evaluate_policy(self, run, row, payload):
         """The policy record of an awaiting_decision event: {sha256, outcome, checks}. Every check runs on the
@@ -1234,16 +1292,16 @@ class Ledger:
         cand_seq, cand = self._last_event(run, "candidate_ready")
         if payload.get("candidate_sha256") != cand["sha256"]:
             raise WBError(409, "candidate_sha256 与当前候选不一致（决定已过期或抄错）：请重新 wb next 并向人确认")
-        verdict = self._last_event(run, "awaiting_decision")[1]
         event = None
         if decision == "adopt":
-            if self._supplements(run, cand_seq)[1] is False:
+            problem = self._adopt_problem(run)
+            if problem == "supplement_failed":
                 raise WBError(409, "supplement_failed: 最近一次重跑未全部通过，不能采纳")
-            if verdict.get("verdict") != "pass":
+            if problem:
                 raise WBError(400, "最后一次判定不是 pass，不能采纳，只能驳回")
             state = "adopted"  # terminal; nothing is applied or merged
         elif decision == "reject":
-            state = "decision_rejected" if row["candidates"] < row["max_candidates"] else "rejected"
+            state = self._rejected_state(row)
         elif decision == "defer":
             state = "decision_deferred"
         elif decision == "resume":
@@ -1615,7 +1673,8 @@ class Ledger:
                     # the policy's own adoption: never a word, reason or decision by a human or by V
                     out[-1]["decision"] = {"seq": seq, "outcome": "adopted", "reason": "", "decided_by": "policy"}
                 else:
-                    out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", "")}
+                    out[-1]["decision"] = {"seq": seq, "outcome": kind, "reason": p.get("reason", ""),
+                                           **({"decided_by": "delegate"} if p.get("decided_by") == "delegate" else {})}
         return out
 
     def _rounds(self, run):
@@ -1962,8 +2021,12 @@ class Ledger:
         return out
 
     def _wrap_event(self, run, op, status, payload, draft=None, bundle=None):
+        at = time.time()
+        if op == "propose":  # always a new matter (_matter_standing), even after the clock went back
+            last = self.db.execute("SELECT MAX(at) FROM delegation_events WHERE run_id=?", (run,)).fetchone()[0]
+            at = at if last is None else max(at, math.nextafter(last, math.inf))
         self.db.execute("INSERT INTO wrapup_events(run_id,op,status,payload,draft,bundle,at) VALUES(?,?,?,?,?,?,?)",
-                        (run, op, status, json.dumps(payload, sort_keys=True), draft, bundle, time.time()))
+                        (run, op, status, json.dumps(payload, sort_keys=True), draft, bundle, at))
 
     def _wrap_item(self, run, kind, event_seq):
         self.db.execute("INSERT INTO inbox(run_id,role,event_seq,kind) VALUES(?,?,?,?)", (run, "V", event_seq, kind))
@@ -1975,6 +2038,11 @@ class Ledger:
         self.db.execute("UPDATE inbox SET acked=1 WHERE id=?", (r["id"],))
         if following:
             self._wrap_item(run, following, r["event_seq"])
+
+    def _wrap_close(self, run, decision, record):
+        """Store anyone's decision on the draft and move V's work item on. The caller commits."""
+        self._wrap_event(run, decision, WRAPUP_DECISIONS[decision], record)
+        self._wrap_turn(run, "wrapup_approval", "wrapup" if decision == "revise" else None)
 
     def _wrap_command(self, run, command, *extra):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wrapup.py")
@@ -2242,28 +2310,31 @@ class Ledger:
                                        {**goal, "source": "human", "owner": "E", "severity": "high",
                                         "visibility": "shared", "attempt": None})
                     self._ticket_event(run, tid, "update", "V", {"note": RELAY_LABEL})
-                self._wrap_event(run, decision, status, record)
-                self._wrap_turn(run, "wrapup_approval", "wrapup" if decision == "revise" else None)
+                self._delegation_void(run)
+                self._wrap_close(run, decision, record)
             self._wrap_commit(run, key, fingerprint, result, write)
             return self._wrap_export(run, key, wrap, result) if decision == "approve" else result
 
-    def _wrap_export(self, run, key, wrap, result):
-        """Export the just approved wrap-up and record the outcome in its idempotency result; never raises for an
-        ordinary error, since the approval is already committed."""
-        result = {k: v for k, v in result.items() if k != "export_error"}
+    def _wrap_files(self, wrap):
+        """Export the approved bytes to next-task beside the ledger: {export_path} or {export_error}."""
         out = os.path.join(os.path.dirname(os.path.abspath(self.path)), "next-task")
         try:
             import handoff  # here: handoff and wrapup import this module
             import wrapup
             try:
                 wrapup.export(wrap, out)
-                result["export_path"] = out
+                return {"export_path": out}
             except handoff.ExportError as e:
-                result["export_error"] = str(e)
+                return {"export_error": str(e)}
         except OSError as e:
-            result["export_error"] = f"out_unwritable: {out}: {e.strerror}"
+            return {"export_error": f"out_unwritable: {out}: {e.strerror}"}
         except Exception as e:
-            result["export_error"] = f"export_failed: {type(e).__name__}"
+            return {"export_error": f"export_failed: {type(e).__name__}"}
+
+    def _wrap_export(self, run, key, wrap, result):
+        """Export the just approved wrap-up and record the outcome in its idempotency result; never raises for an
+        ordinary error, since the approval is already committed."""
+        result = {**{k: v for k, v in result.items() if k != "export_error"}, **self._wrap_files(wrap)}
         try:
             self.db.execute("UPDATE idem SET result=? WHERE run_id=? AND role='V' AND key=?",
                             (json.dumps(result, sort_keys=True), run, key))
@@ -2272,6 +2343,378 @@ class Ledger:
             with contextlib.suppress(Exception):  # the provisional result stays; the caller gets the real one
                 self.db.rollback()
         return result
+
+    # --- monitored delegation (wb-delegation/1) ---
+    @staticmethod
+    def _keyed(pairs):
+        """A dict of all pairs: a masked key that is already taken gets a number."""
+        out = {}
+        for key, value in pairs:
+            name, n = key, 1
+            while name in out:
+                n += 1
+                name = f"{key}({n})"
+            out[name] = value
+        return out
+
+    def _token_free(self, value):
+        """value (JSON) with every token of this ledger in its texts and keys replaced."""
+        tokens = [re.escape(r["token"]) for r in self.db.execute("SELECT token FROM tokens") if r["token"]]
+        pattern = re.compile("|".join(tokens) or r"(?!)", re.I)
+
+        def clean(v):
+            if isinstance(v, str):
+                return pattern.sub(MASKED, v)
+            if isinstance(v, dict):
+                return self._keyed((clean(k), clean(x)) for k, x in v.items())
+            return [clean(x) for x in v] if isinstance(v, list) else v
+        return clean(value)
+
+    def _delegation_event(self, run, kind, payload, review=None, at=0):
+        """Append one audit record; returns its seq, which is also the review_id of a `submitted` record."""
+        payload = json.dumps(self._token_free(payload), sort_keys=True)
+        at = max(time.time(), at)
+        if kind == "submitted":
+            return self.db.execute(
+                "INSERT INTO delegation_events(seq,run_id,review_id,kind,payload,at) SELECT n,?,n,?,?,? FROM (SELECT "
+                "COALESCE((SELECT seq FROM sqlite_sequence WHERE name='delegation_events'),0)+1 AS n)",
+                (run, kind, payload, at)).lastrowid
+        return self.db.execute("INSERT INTO delegation_events(run_id,review_id,kind,payload,at) VALUES(?,?,?,?,?)",
+                               (run, review, kind, payload, at)).lastrowid
+
+    def _open_review(self, run):
+        """The review in progress (at most one), or None."""
+        found = delegation.reviews(delegation.records(self.db, run))
+        return next((r for r in found if r["outcome"] is None), None)
+
+    def _pending_matter(self, run):
+        """What awaits a decision: {subject, sha256, at (of its submission)}, or None."""
+        if self._row(run)["state"] == "awaiting_decision":
+            seq, cand = self._last_event(run, "candidate_ready")
+            at = self.db.execute("SELECT at FROM events WHERE seq=?", (seq,)).fetchone()["at"]
+            return {"subject": "candidate", "sha256": cand["sha256"], "at": at}
+        wrap = self._wrap(run)
+        if wrap.get("status") != "awaiting_approval":
+            return None
+        at = self.db.execute("SELECT at FROM wrapup_events WHERE run_id=? AND op='propose' ORDER BY seq DESC LIMIT 1",
+                             (run,)).fetchone()["at"]
+        return {"subject": "draft", "sha256": wrap["draft_sha256"], "at": at}
+
+    def _matter_standing(self, run, matter):
+        """delegation.standing of this very candidate or draft. The same draft proposed again is a new matter, hence
+        the time (see _wrap_event and _delegation_event)."""
+        return delegation.standing([r for r in delegation.reviews(delegation.records(self.db, run))
+                                    if r["submitted"]["subject"] == matter["subject"] and r["at"] >= matter["at"]
+                                    and r["submitted"]["subject_sha256"] == matter["sha256"]])
+
+    def _matter_material(self, run, subject):
+        """(material, evidence ids with their kinds) for the delegate and the senators: at most what E may see. E's own
+        plan and patch stay as they are; other people's text that matches the holdout is masked."""
+        row, markers = self._row(run), self._run_markers(run)
+
+        def mask(text):
+            return MASKED if isinstance(text, str) and _has_marker(text, markers) else text
+        if subject == "draft":
+            wrap = self._wrap(run)
+            bundle = json.loads(wrap["bundle"])
+            material = {"task": mask(row["task"]), "draft": wrap["draft"].decode("utf-8"),
+                        "draft_sha256": wrap["draft_sha256"], "bundle_sha256": wrap["bundle_sha256"],
+                        "bundle": bundle, "items": wrap["items"],
+                        "excluded": [mask(x) for x in wrap["excluded"]]}
+            ids = ([(f"event:{self._last_event(run, 'adopted')[0]}", "adopted")] +
+                   [(f"L:{x['id']}", "lesson") for x in bundle["lessons"]] +
+                   [(f"I:{x['source_run']}/{x['id']}", "issue") for x in bundle["issues"]])
+            return self._token_free(material), [{"id": i, "kind": k} for i, k in ids]
+        seqs = {k: self._last_event(run, k) for k in ("candidate_ready", "evidence_ready", "awaiting_decision",
+                                                      "supplement_ready")}
+        cand_seq, cand = seqs["candidate_ready"]
+        ev, verdict = seqs["evidence_ready"][1], seqs["awaiting_decision"][1]
+        if (seqs["supplement_ready"][0] or 0) < cand_seq:
+            del seqs["supplement_ready"]
+        public = json.loads(row["acceptance_public"])
+        public["files"] = self._keyed((mask(name), mask(text)) for name, text in public["files"].items())
+        if "regression" in public:
+            public["regression"]["files"] = [mask(x) for x in public["regression"]["files"]]
+        public["holdout"] = {k: v for k, v in public.get("holdout", {}).items() if k != "sha256"}
+        used, passed = self._supplements(run, cand_seq)
+        tickets = list(self._visible_tickets(run, SCOPES["E"]).values())
+        self._mask_tickets(run, tickets)
+        material = {
+            "task": mask(row["task"]), "acceptance": {"public": public, "pass_rule": public["pass_rule"]},
+            "attempt": cand["attempt"], "plan": cand.get("plan"), "patch": cand["patch"], "paths": cand["paths"],
+            "evidence_status": ev.get("status"), "suites": self._evidence_for_e(ev)["suites"],
+            "verdict": verdict["verdict"], "verdict_summary": mask((verdict.get("for_e") or {}).get("summary")),
+            "supplement": ({"reruns_used": used, "latest_rerun_passed": passed}
+                           if used or "supplement_ready" in seqs else None), "tickets": tickets}
+        return self._token_free(material), ([{"id": f"event:{seq}", "kind": k} for k, (seq, _) in seqs.items()] +
+                                            [{"id": f"ticket:{t['id']}", "kind": "ticket"} for t in tickets])
+
+    def delegate(self, token):
+        """GET /delegate: the table's state and the pending matter. Read-only."""
+        with self.lock:
+            run = self._delegation_run(token, "delegate")
+            table, matter, pending = delegation.load(self.delegation_table), self._pending_matter(run), None
+            if matter:
+                subject, standing = matter["subject"], self._matter_standing(run, matter)
+                material, evidence = self._matter_material(run, subject)
+                pending = {"subject": subject, "sha256": matter["sha256"],
+                           "matters": [m for m, (s, _) in delegation.MATTERS.items() if s == subject],
+                           "adopt_allowed": subject == "draft" or self._adopt_problem(run) is None,
+                           "rounds_used": standing["used"], "escalated": standing["escalated"],
+                           "review": standing["pending"] and {"review_id": standing["pending"]["id"],
+                                                              "status": "pending"},
+                           "material": material, "evidence": evidence}
+            return {"run_id": run, "delegation": {"status": table["status"], "sha256": table["sha256"], "levels": {
+                m: delegation.level(table, m) for m in delegation.MATTERS}}, "pending": pending}
+
+    def delegate_audit(self, token):
+        with self.lock:
+            run = self._delegation_run(token, "delegate")
+            return {"run_id": run, "records": delegation.records(self.db, run)}
+
+    def delegate_decide(self, token, request):
+        """Start the review of one decision. Every refusal after the idempotency check is recorded."""
+        with self.lock:
+            run = self._delegation_run(token, "delegate")
+            given = request if isinstance(request, dict) else {}
+            key, fingerprint = given.get("key"), json.dumps(["delegate_decide", request], sort_keys=True)
+            if self._delegate_key(key):
+                try:
+                    prior = self._replay(run, "delegate", key, fingerprint)
+                except WBError:
+                    raise WBError(400, "delegate_invalid: key 已用于另一个请求")
+                if prior is not None:
+                    return prior
+            table = delegation.load(self.delegation_table)
+            self.db.commit()  # as in _write_ticket
+            try:
+                try:
+                    matter, number = self._delegate_check(run, request, table)
+                except WBError as e:
+                    text = {k: given[k] if isinstance(given.get(k), str) else None
+                            for k in ("matter", "sha256", "reason", "basis")}
+                    ids = given.get("evidence")
+                    ids = [x for x in ids if isinstance(x, str)][:20] if isinstance(ids, list) else None
+                    # tokens go first: a cut one would no longer be recognised
+                    text, ids = self._token_free([text, ids])
+                    text = {k: v and delegation.clip(v, 2048) for k, v in text.items()}
+                    self._delegation_event(run, "refused", {
+                        "actor": "delegate", "code": str(e).partition(":")[0],
+                        "level": delegation.level(table, given.get("matter")), "table_sha256": table["sha256"],
+                        "matter": text["matter"], "subject_sha256": text["sha256"], "reason": text["reason"],
+                        "basis": text["basis"], "evidence": ids and [delegation.clip(x, 200) for x in ids]})
+                    self.db.commit()
+                    raise
+                name = request["matter"]
+                review = self._delegation_event(run, "submitted", {
+                    "actor": "delegate", "table_sha256": table["sha256"], "matter": name, "subject": matter["subject"],
+                    "subject_sha256": matter["sha256"], "decision": delegation.MATTERS[name][1],
+                    **{k: request[k] for k in ("reason", "basis", "evidence")}, "round": number,
+                    **{k: table["matters"][name][k] for k in delegation.SNAPSHOT}}, at=matter["at"])
+                result = {"ok": True, "status": "pending", "review_id": review, "round": number}
+                self._remember(run, "delegate", key, fingerprint, result)
+                self.db.commit()
+                return result
+            except Exception:
+                self.db.rollback()
+                raise
+
+    @staticmethod
+    def _delegate_key(key):
+        return isinstance(key, str) and key != "" and _short_text("k" + key, sys.maxsize)
+
+    def _delegate_check(self, run, request, table):
+        """(matter, round), or the first refusal in the contract's order."""
+        def need(ok, field, msg):
+            if not ok:
+                raise WBError(400, f"delegate_invalid: {field} {msg}")
+        fields = ("matter", "sha256", "reason", "basis", "evidence", "key")
+        need(isinstance(request, dict), "、".join(fields), "须组成一个 JSON 对象")
+        for name in fields:
+            need(name in request, name, "缺失")
+        extra = sorted(set(request) - set(fields))
+        need(not extra, ascii(self._token_free(extra))[:200], "是多余字段")
+        name, evidence = request["matter"], request["evidence"]
+        need(isinstance(name, str) and name in delegation.MATTERS, "matter", f"须是 {'、'.join(delegation.MATTERS)} 之一")
+        need(_short_text(request["sha256"], 200), "sha256", "须是当前候选或草稿的 sha256")
+        for field in ("reason", "basis"):
+            need(_short_text(request[field], 2048), field, "须是非空白字符串，最多 2048 字节")
+        need(isinstance(evidence, list) and 1 <= len(evidence) <= 20 and all(_short_text(x, 2048) for x in evidence)
+             and len(set(evidence)) == len(evidence), "evidence", "须是 1 至 20 个互不重复的证据 id")
+        need(self._delegate_key(request["key"]), "key", "须是非空字符串")
+        for field in fields:
+            need(not self._has_token(evidence if field == "evidence" else [request[field]]), field, "含本账本的 token")
+
+        def refuse(code, msg, status=409):
+            raise WBError(status, f"{code}: {msg}")
+        code = delegation.problem(table, name)
+        if code:
+            refuse(code, delegation.PROBLEMS[code], 403 if code == "delegation_unavailable" else 409)
+        subject, decision = delegation.MATTERS[name]
+        matter = self._pending_matter(run)
+        if matter is None or matter["subject"] != subject:
+            refuse("delegate_not_pending", "当前没有该类待决事项")
+        if request["sha256"] != matter["sha256"]:
+            refuse("delegate_stale", "sha256 不是当前候选或草稿：请重新 wb delegate show")
+        standing = self._matter_standing(run, matter)
+        if standing["escalated"]:
+            refuse("delegate_escalated", "本事项已交给用户，不能再提交")
+        if standing["pending"]:
+            refuse("delegate_review_pending", "本事项已有进行中的审查")
+        known = {x["id"] for x in self._matter_material(run, subject)[1]}
+        need(set(evidence) <= known, "evidence", "含不可引用的 id：只能用 wb delegate show 所列的")
+        code = self._adopt_problem(run) if name == "candidate_adopt" else None
+        if code == "supplement_failed":
+            refuse(code, "最近一次重跑未全部通过，不能采纳")
+        if code:
+            refuse(code, "最后一次判定不是 pass，不能采纳，只能驳回", 400)
+        if any(x["matter"] == name and x["reason"].strip() == request["reason"].strip() for x in standing["refused"]):
+            refuse("delegate_unchanged", "与未通过的提交相同：须先修改决定或 reason")
+        return matter, standing["used"] + 1
+
+    def senate_next(self, token):
+        """GET /senate/next: the opinion wanted now. Read-only; job_id stays until it is answered."""
+        with self.lock:
+            run = self._delegation_run(token, "senator")
+            review, matter = self._open_review(run), self._pending_matter(run)
+            submitted = review and review["submitted"]
+            if not review or not matter or matter["sha256"] != submitted["subject_sha256"]:
+                return {"job": None}
+            material = self._matter_material(run, matter["subject"])[0]
+            return {"job": {"job_id": review["last"], "model": delegation.turn(review)[2]["model"],
+                            "timeout_s": submitted["timeout_s"], "system": delegation.SYSTEM,
+                            "prompt": delegation.prompt(submitted, material)}}
+
+    def senate_opinion(self, token, request):
+        """An incomplete opinion, or one of another model than asked, counts as a failed attempt."""
+        def judge(model):
+            reported, account, reason = (request.get(k) for k in ("model", "account", "reason"))
+            named = isinstance(reported, str) and (reported == model or isinstance(account, str)
+                                                   and f"{account}/{reported}" == model)
+            if not named:
+                return "model_mismatch", "model 与名单不符"
+            if request.get("vote") not in delegation.VOTES:
+                return "format", "vote 缺失或不是 approve、oppose、abstain"
+            if not _short_text(reason, 4096):
+                return "format", "reason 缺失、空白或超过 4096 字节"
+            return ("format", "account 类型错") if not isinstance(account, (str, type(None))) else (None, None)
+        return self._senate_answer(token, request, "opinion", {"vote", "reason", "model", "account"}, judge)
+
+    def senate_failure(self, token, request):
+        def judge(_):
+            return request["kind"], request["detail"]
+        return self._senate_answer(token, request, "failure", {"kind", "detail", "model"}, judge)
+
+    def _senate_answer(self, token, request, route, optional, judge):
+        """Record one answer to the current job and any outcome and effect, in one commit. judge(model) gives (failure
+        kind, detail), or (None, None) for an opinion that counts."""
+        def need(ok, msg):
+            if not ok:
+                raise WBError(400, f"senate_invalid: {msg}")
+        with self.lock:
+            run = self._delegation_run(token, "senator")
+            need(isinstance(request, dict), "请求须是 JSON 对象")
+            need(type(request.get("job_id")) is int, "job_id 须是整数")
+            need(set(request) <= {"job_id"} | optional, "含多余字段")
+            if route == "failure":
+                need(request.get("kind") in delegation.FAILURES, f"kind 须是 {'、'.join(delegation.FAILURES)} 之一")
+                need(isinstance(request.get("detail"), str) and
+                     len(request["detail"].encode("utf-8", "surrogatepass")) <= 2000, "detail 须是字符串，最多 2000 字节")
+            job, fingerprint = request["job_id"], json.dumps([route, request], sort_keys=True)
+            done = self.db.execute("SELECT result FROM idem WHERE run_id=? AND role='senator' AND key=? AND "
+                                   "fingerprint=?", (run, str(job), fingerprint)).fetchone()
+            if done:
+                return json.loads(done["result"])
+            review = self._open_review(run)
+            if review is None or review["last"] != job:
+                raise WBError(409, "senate_stale: 不是当前的 job")
+            seat, attempt, senator = delegation.turn(review)
+            failure, detail = judge(senator["model"])
+            record = {"seat": seat, "attempt": attempt, "senator": senator["name"], "model": senator["model"]}
+            self.db.commit()  # as in _write_ticket
+            try:
+                if failure:
+                    reported = request.get("model")
+                    record.update(kind=failure, detail=detail, reported_model=delegation.clip(
+                        self._token_free(reported), 200) if isinstance(reported, str) else None)
+                else:
+                    record.update(vote=request["vote"], reason=request["reason"])
+                self._delegation_event(run, "failure" if failure else "opinion", record, review["id"])
+                review = self._open_review(run)
+                status, wrap, following = "pending", None, None
+                exhausted = review["failed"][seat] >= delegation.ATTEMPTS
+                if exhausted:
+                    following = delegation.replacement(review, seat)
+                    if following:
+                        self._delegation_event(run, "replaced", {"seat": seat, "from": senator, "to": following},
+                                               review["id"])
+                if exhausted and not following or delegation.turn(review) is None:
+                    status, wrap = self._conclude(run, review)
+                result = {"ok": True, "accepted": route == "failure" or not failure, "failure": failure,
+                          "review_id": review["id"], "review_status": status}
+                self._remember(run, "senator", str(job), fingerprint, result)
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            if wrap:  # the approval is committed: a failed export or record never undoes it
+                try:
+                    self._delegation_event(run, "export", self._wrap_files(wrap), review["id"])
+                    self.db.commit()
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        self.db.rollback()
+            return result
+
+    def _conclude(self, run, review):
+        """Read the table again, write the outcome of a finished review and carry out a decision that passed. Returns
+        (result, the wrap-up to export or None); the caller commits."""
+        submitted, wrap = review["submitted"], None
+        table = delegation.load(self.delegation_table)
+        cause = delegation.withdrawn(table, submitted)
+        if cause:
+            result = "revoked"
+        elif len(review["votes"]) < 2:
+            result, cause = "escalated", "no_senator"
+        elif delegation.passed(review["votes"].values()):
+            result, wrap = "effective", self._delegate_effect(run, review)
+        elif submitted["round"] < delegation.ROUNDS:
+            result = "not_passed"
+        else:
+            result, cause = "escalated", "second_not_passed"
+        self._delegation_outcome(run, review, result, cause, table["sha256"], "delegate" if result == "effective" else None)
+        return result, wrap
+
+    def _delegation_outcome(self, run, review, result, cause, digest, by):
+        self._delegation_event(run, "outcome", {
+            "level": "monitored", "result": result, "cause": cause, "table_sha256": digest, "decided_by": by,
+            **{k: review["submitted"][k] for k in ("matter", "subject_sha256")}}, review["id"])
+
+    def _delegation_void(self, run):
+        """The user has decided: end a review in progress."""
+        review = self._open_review(run)
+        if review:
+            self._delegation_outcome(run, review, "void", "user_decision", None, "user")
+
+    def _delegate_effect(self, run, review):
+        """Carry out a decision that passed, as the user's. Returns the wrap-up to export."""
+        submitted, matter, row = review["submitted"], self._pending_matter(run), self._row(run)
+        if matter is None or (matter["subject"], matter["sha256"]) != (submitted["subject"], submitted["subject_sha256"]):
+            raise WBError(409, "senate_stale: 事项已不在待决")  # only if something else wrote to the ledger
+        decision = submitted["decision"]
+        record = {"decision": decision, "reason": submitted["reason"], "decided_by": "delegate",
+                  "review_id": review["id"]}
+        if matter["subject"] == "draft":
+            wrap = self._wrap(run)
+            self._wrap_close(run, decision, {**record, "goal_ticket": None,
+                                             **{k: wrap[k] for k in ("draft_sha256", "bundle_sha256")}})
+            return wrap if decision == "approve" else None
+        state = "adopted" if decision == "adopt" else self._rejected_state(row)
+        cand = self._last_event(run, "candidate_ready")[1]
+        self._switch(run, row, state, state, "delegate", {
+            **record, "candidate_sha256": cand["sha256"], "attempt": cand["attempt"],
+            "evidence_seq": self._last_event(run, "evidence_ready")[0]}, closes=True)
+        return None
 
     # --- observer dashboard (read-only) ------------------------------------------------------------------
     def _touch(self, run, role, kind, seq):
@@ -2408,15 +2851,23 @@ class Ledger:
             if st == "supplement_running" and a == cur_att:
                 steps["V3"], steps["H"] = {"status": "ready"}, {"status": "waiting"}
             d = decisions.get(a)
+            delegated = d is not None and d[0]["actor"] == "delegate"
             if d is not None and d[0]["actor"] == "policy":
                 steps["H"] = {"status": "not_applicable"}
             elif d is not None:
+                word = "采纳" if d[1].get("decision") == "adopt" else "驳回"
                 steps["H"] = {"status": "done", "seq": d[0]["seq"], "at": d[0]["at"], "actor": d[0]["actor"],
-                              "summary": ("采纳" if d[1].get("decision") == "adopt" else "驳回") + "（由 V 转述）"}
+                              "summary": DELEGATE_ZH + word if delegated else word + "（由 V 转述）"}
                 if d[0]["kind"] == "decision_rejected":
-                    for nd, text in (("E4", "读取人工驳回原因"), ("E5", "诊断并准备下一轮方案")):
+                    for nd, text in (("E4", "读取代理人驳回原因" if delegated else "读取人工驳回原因"),
+                                     ("E5", "诊断并准备下一轮方案")):
                         steps[nd] = {"status": "done", "seq": d[0]["seq"], "at": d[0]["at"], "actor": "E",
                                      "summary": text}
+            if delegated:  # E's and V's own texts may name a human too: point to the full text instead
+                for step in steps.values():
+                    text = step.get("summary") or ""
+                    if any(w in text.replace("代理人的", " ") for w in ("人工", "转述", "人的")):
+                        step["summary"] = "已记录，原文见本轮的方案、候选与判定"
             plan = None
             if p is not None:
                 pl = p[1].get("plan") if isinstance(p[1].get("plan"), dict) else {}
@@ -2487,7 +2938,13 @@ class Ledger:
             elif e["kind"] in HUMAN_EVENTS:
                 ev_attempt = src.get("attempt")
                 # human decisions only: not the policy's adoption; defer/supplement text is served by /audit
-                if e["kind"] in DECISION_EVENTS and e["actor"] != "policy":
+                if e["kind"] in DECISION_EVENTS and e["actor"] == "delegate":
+                    decisions.append({"seq": e["seq"], "at": e["at"], "actor": "delegate", "attempt": ev_attempt,
+                                      "outcome": e["kind"],
+                                      **{k: src.get(k) for k in ("decision", "reason", "candidate_sha256",
+                                                                 "decided_by", "review_id")},
+                                      "label": DELEGATE_LABEL})
+                elif e["kind"] in DECISION_EVENTS and e["actor"] != "policy":
                     decisions.append({"seq": e["seq"], "at": e["at"], "actor": e["actor"], "attempt": ev_attempt,
                                       "outcome": e["kind"],
                                       **{k: src.get(k) for k in ("decision", "reason", "human_reply",
@@ -2576,7 +3033,15 @@ class Ledger:
         return {"id": r["id"], "kind": r["kind"], "task": r["task"], "state": r["state"],
                 "candidates": r["candidates"], "max_candidates": r["max_candidates"], "created": r["created"],
                 "last_event_at": events["at"] if events else r["created"],
-                **({"human_gate": r["human_gate"]} if r["human_gate"] is not None else {})}
+                **({"human_gate": r["human_gate"]} if r["human_gate"] is not None else {}), **self._decider(r)}
+
+    def _decider(self, row):
+        """{"decided_by": "delegate"} while the run is in a state that the delegate's decision led to, else {}."""
+        if row["state"] not in DECISION_EVENTS:
+            return {}
+        last = self.db.execute("SELECT actor FROM events WHERE run_id=? AND kind IN (?,?,?) ORDER BY seq DESC LIMIT 1",
+                               (row["id"], *DECISION_EVENTS)).fetchone()
+        return {"decided_by": "delegate"} if last and last["actor"] == "delegate" else {}
 
     def dashboard_detail(self, token, run_id, reveal):
         """GET /ui/runs/<id>?reveal=1. Observer token: redacted view of its run; reveal only widens this.
@@ -2658,7 +3123,7 @@ class Ledger:
             for row in rows:
                 found = self._visible_tickets(row["id"], SCOPES["V"]).values()
                 shared = [t for t in found if t["visibility"] == "shared"]
-                tasks.append({**self._task_summary(row, self._transitions(row["id"]), now),
+                tasks.append({**self._task_summary(row, self._transitions(row["id"]), now), **self._decider(row),
                               "tickets": self._ticket_counts(shared), "hidden_v_only": len(found) - len(shared)})
             return {"scope": "admin" if own is None else "observer", "now": now, "tasks": tasks}
 
@@ -2731,6 +3196,8 @@ class Ledger:
                     result = t["payload"].get("verdict") if t["payload"].get("verdict") in ("pass", "fail") else None
                 elif key == "review":
                     result = t["to"]
+                    if t["actor"] == "delegate":
+                        node.update(label="代理人决定", owner="delegate")
                 node.update(status="done", seq=t["seq"], at=t["at"], duration_s=t["after_s"], result=result)
             elif (key, a) == active:
                 since = ts[-1]["at"] if ts else row["created"]
@@ -2795,8 +3262,8 @@ class Ledger:
                     # edges of the later waiting states (and the note self-loop) only once they happened
                     if not hits and (a == b or {a, b} & {"decision_deferred", "supplement_running"}):
                         continue
-                    edges.append({"from": a, "to": b,
-                                  "actor": "policy" if any(t["actor"] == "policy" for t in hits) else actor,
+                    other = next((t["actor"] for t in hits if t["actor"] in ("policy", "delegate")), actor)
+                    edges.append({"from": a, "to": b, "actor": other,
                                   "count": len(hits), "last_at": hits[-1]["at"] if hits else None})
             used = {e[k] for e in edges for k in ("from", "to")}
             states = []
@@ -2818,7 +3285,8 @@ class Ledger:
             wrap = self._wrap(run_id)
             if wrap:
                 drafted = wrap["status"] not in ("record", "draft")
-                out["wrapup"] = {"status": wrap["status"], "draft_sha256": wrap["draft_sha256"] if drafted else None}
+                out["wrapup"] = {"status": wrap["status"], "draft_sha256": wrap["draft_sha256"] if drafted else None,
+                                 **({"decided_by": "delegate"} if wrap.get("decided_by") == "delegate" else {})}
             return out
 
     def dashboard_audit(self, token, run_id, reveal):
@@ -2840,14 +3308,18 @@ class Ledger:
             for e in self.db.execute("SELECT seq,kind,actor,payload,at FROM events WHERE run_id=? AND kind IN (%s) "
                                      "ORDER BY seq" % ",".join("?" * len(HUMAN_EVENTS)), (run_id, *HUMAN_EVENTS)):
                 p = json.loads(e["payload"])
-                by = ("policy" if e["actor"] == "policy" else
+                by = (e["actor"] if e["actor"] in ("policy", "delegate") else
                       "runner" if e["kind"] == "supplement_ready" and p.get("mode") == "rerun" else "human_relayed")
                 # a rerun's event is the runner's evidence: only its mode is ever copied out of it
                 keep = ("mode",) if by == "runner" else ("mode", "reason", "human_reply")
                 actions.append({"seq": e["seq"], "kind": e["kind"], "at": e["at"], "actor": e["actor"],
                                 "decided_by": by, **({k: p[k] for k in keep if k in p} if reveal else {})})
+            records = delegation.records(self.db, run_id)
+            if not reveal:
+                for r in records:
+                    r["payload"] = {k: v for k, v in r["payload"].items() if k not in ("reason", "basis", "detail")}
             return {"run_id": run_id, "reveal": bool(reveal), "policy": policy, "evaluation": evaluation,
-                    "actions": actions}
+                    "actions": actions, **({"delegation": {"records": records}} if records else {})}
 
     def dashboard_congress(self, token, run_id, congress, record):
         """GET /ui/runs/<id>/congress: what congress_watch.py recorded about this run. Read-only."""
@@ -2911,14 +3383,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_api(self, method):
         path, _, query = self.path.partition("?")
+        bad = None
         try:
             d = self.body() if method == "POST" else {}
-        except ValueError:
-            if path != "/stages":
+            if path in DELEGATION_POSTS:
+                json.dumps([[d]])  # the ledger must be able to write it out again
+        except (ValueError, RecursionError) as e:
+            if isinstance(e, RecursionError) and path not in DELEGATION_POSTS:
                 raise
-            d = None  # the ledger refuses it, after authentication and role
+            d, bad = None, e  # raised below, once the token may use the route
+            if path == "/stages" or path in DELEGATION_POSTS:
+                bad = None  # the ledger refuses it, after authentication and role
         L, t = self.ledger, self.bearer()
         if (method, path) == ("POST", "/runs"):
+            L.fence(t)
+            if bad:
+                raise bad
             if not self.admin_token or not hmac.compare_digest(t, self.admin_token):
                 raise WBError(401, "admin token required")
             return self.send(200, L.create(d.get("task"), d.get("max_candidates", 2), d.get("kind", "toy"),
@@ -2950,6 +3430,16 @@ class Handler(BaseHTTPRequestHandler):
             ("POST", "/transition"): lambda: L.transition(t, d["target"], d.get("payload"), d.get("key")),
             ("POST", "/say"): lambda: L.say(t, d.get("text"), d.get("key")),
         }
+        delegated = {
+            ("GET", "/delegate"): lambda: L.delegate(t),
+            ("POST", "/delegate/decide"): lambda: L.delegate_decide(t, d),
+            ("GET", "/delegate/audit"): lambda: L.delegate_audit(t),
+            ("GET", "/senate/next"): lambda: L.senate_next(t),
+            ("POST", "/senate/opinion"): lambda: L.senate_opinion(t, d),
+            ("POST", "/senate/failure"): lambda: L.senate_failure(t, d),
+        }
+        if (method, path) in delegated:
+            return self.send(200, delegated[method, path]())
         fn = routes.get((method, path))
         if fn is None and method == "GET" and path.startswith("/inbox/"):
             fn = lambda: L.item(t, int(path[len("/inbox/"):]))  # ValueError -> 400
@@ -2969,6 +3459,10 @@ class Handler(BaseHTTPRequestHandler):
                       "content": lambda: L.dashboard_content(t, rid, reveal),
                       "audit": lambda: L.dashboard_audit(t, rid, reveal),
                       "congress": lambda: L.dashboard_congress(t, rid, *self.congress)}[view]
+        if fn is not None and path != "/whoami":
+            L.fence(t)
+        if bad:
+            raise bad
         if fn is None:
             return self.send(404, {"error": "not found"})
         self.send(200, fn())
@@ -3093,7 +3587,10 @@ def serve(db, port=0, host="127.0.0.1"):
     webhook = os.environ.get("WB_LARK_WEBHOOK_URL", "")
     if webhook and not valid_lark_url(webhook):
         sys.exit("Invalid Lark webhook configuration")
-    Handler.ledger = Ledger(db, admin_token=admin, notifications=bool(webhook))
+    table = os.environ.get("WB_DELEGATION", "")
+    if table and not os.path.isabs(table):
+        sys.exit("WB_DELEGATION must be an absolute path")
+    Handler.ledger = Ledger(db, admin_token=admin, notifications=bool(webhook), delegation_table=table)
     backlog = Handler.ledger.db.execute("SELECT COUNT(*) FROM handoff_outbox WHERE sent=0").fetchone()[0]
     if backlog and not webhook:  # disabled config on restart: say so, never send the old notices
         print(f"wb-notify: {backlog} undelivered handoff notice(s) kept; notifications disabled (no webhook set)",

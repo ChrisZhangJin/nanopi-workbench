@@ -236,13 +236,22 @@ def _mount_option(mount):
     return out.getvalue()
 
 
-def _build(plan, role, entry, launch):
+def _check_secret(sources, secret):
+    """Refuse a role when one of its sources is, or contains, a file of the user's or the delegate's."""
+    for source in sources:
+        for path in secret:
+            if _within(_real(path), _real(source)):
+                raise Refused(f"{source} (real path {_real(source)}) leads to {path}, which a container must not see")
+
+
+def _build(plan, role, entry, launch, secret):
     """(command, mounts, warnings) of one role; creates its directories and config copies. Raises when refused."""
     config, mcp = _setting("CONFIG_" + role), _setting("MCP_V") if role == "V" else None
     config, mcp = config and _abs(config), mcp and _abs(mcp)
     binds = plan.binds(role)
     if role == "E":
         plan.check_e(binds, config)
+    _check_secret([*(s for s, _, _ in binds), *filter(None, (config, mcp))], secret)
     masks = [*(plan.private_dirs() if role == "E" else ()), plan.dot]
     mounts = [{"type": "bind", "source": s, "target": t, "readonly": ro} for s, t, ro in binds]
     mounts += [{"type": "tmpfs", "source": None, "target": t, "readonly": True} for t in masks]
@@ -294,9 +303,10 @@ def _write_manifest(root, entries):
         raise
 
 
-def report(root, here, url, nanopi_bin, launch):
+def report(root, here, url, nanopi_bin, launch, secret=()):
     """Print the command or the refusal of each role and write the manifest. launch(role, program) is the role's
-    launch line with the program word replaced by the quoted path `program`. Refusals never raise."""
+    launch line with the program word replaced by the quoted path `program`. No source of either role may lead to a
+    path in `secret`. Refusals never raise."""
     try:
         loopback = is_loopback(urllib.parse.urlsplit(url).hostname)
     except ValueError:
@@ -319,7 +329,7 @@ def report(root, here, url, nanopi_bin, launch):
     else:
         for role in ROLES:
             try:
-                commands[role], mounts, warnings[role] = _build(plan, role, entries[role], launch)
+                commands[role], mounts, warnings[role] = _build(plan, role, entries[role], launch, secret)
                 entries[role].update(generated=True, mounts=mounts)
             except Exception as e:
                 refuse(role, e)

@@ -7,12 +7,13 @@ Usage: python3 -B resident_loop.py init --resident DIR --root ROOT
        python3 -B resident_loop.py reset --resident DIR
 
 Run by the human on the host, from the LIVE copy: run.sh and the watch use the wb beside this file. init starts
-nothing. Adoption and draft approval stay with the human. Exit status: 0 done or nothing to do; 1 failed, busy,
+nothing. Adoption and draft approval stay with the human, or with a delegate under monitored delegation; after a
+delegate's decision nothing is handed over or started. Exit status: 0 done or nothing to do; 1 failed, busy,
 failure_limit or an unreadable state; 128 + signal when interrupted (a running step goes on). Nothing is forced or
 pushed. Steps are appended to DIR/loop-record.jsonl.
 """
-import argparse, contextlib, datetime, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
-import urllib.request
+import argparse, contextlib, datetime, fcntl, json, os, re, shlex, shutil, signal, sqlite3, subprocess, sys, tempfile
+import time, urllib.parse, urllib.request
 sys.dont_write_bytecode = True
 
 import envfile
@@ -60,6 +61,23 @@ def read_json(path, *keys):
     need(isinstance(data, dict) and all(isinstance(data.get(k), str) and data[k] for k in keys),
          f"{path} lacks {' or '.join(keys)}")
     return data
+
+
+def delegate_decided(ledger, run):
+    """True when the run's adoption, or the approval of its draft, was made by the delegate."""
+    try:
+        db = sqlite3.connect("file:" + urllib.parse.quote(ledger) + "?mode=ro", uri=True)
+        try:
+            adopted = db.execute("SELECT actor FROM events WHERE run_id=? AND kind='adopted' ORDER BY seq DESC LIMIT 1",
+                                 (run,)).fetchone()
+            approved = db.execute("SELECT payload FROM wrapup_events WHERE run_id=? AND op='approve' "
+                                  "ORDER BY seq DESC LIMIT 1", (run,)).fetchone()
+        finally:
+            db.close()
+        return bool(adopted and adopted[0] == "delegate" or
+                    approved and json.loads(approved[0]).get("decided_by") == "delegate")
+    except (sqlite3.Error, ValueError, AttributeError) as e:
+        raise LoopError(f"cannot read who decided from {ledger} ({type(e).__name__})")
 
 
 def load_envs(root):
@@ -289,6 +307,14 @@ class Loop:
         status = wrapup.read(os.path.join(root, "ledger.sqlite"), run).get("status", "none")
         exported = all(os.path.isfile(p) and not os.path.islink(p) for p in
                        (os.path.join(root, "next-task", n) for n in ("TASK.next.md", "bundle.json")))
+        if status == "approved" and delegate_decided(os.path.join(root, "ledger.sqlite"), run):
+            text = (f"delegate_decided: run {run}: the delegate adopted or approved, so nothing is handed over or "
+                    f"started; to go on, run handoff_round.py or land.py yourself"
+                    + ("" if exported else "; the approved draft is not exported yet: run wrapup.py export first"))
+            if text != self.said:
+                print(text, flush=True)
+                self.said = text
+            return 0
         if status != "approved" or not exported:
             self.idle(run, "approved but not exported" if status == "approved" else status)
             return 0

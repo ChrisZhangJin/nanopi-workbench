@@ -228,6 +228,32 @@ History is append-only, and none of these actions changes the candidate count or
 
 **Audit (read-only).** `GET /ui/runs/<id>/audit[?reveal=1]` (admin, or this run's observer) returns the frozen `policy`, its `evaluation` (`adopted` or `manual`) and the decision `actions`, each with `decided_by` `policy`, `human_relayed` or `runner`. Failed check codes and free text (`reason`, `human_reply`, `mode`) appear only with `reveal=1`; E sees none of them anywhere. The dashboard shows it under 轮次记录 as 采纳审计.
 
+## Monitored delegation (`wb-delegation/1`)
+
+Off by default. An agent (the delegate) may decide on a candidate or a next-task draft in your place. A decision takes effect only after two senators, `nanopi -p` calls with different models, have reviewed it: nobody opposes and at least one approves. Your own decision in V's TUI always works and ends a review in progress.
+
+**Enable:** `WB_DELEGATION=/path/table.json ./wb-start.sh <task>`, or `resident_setup.py --delegation FILE` (default `$WB_DELEGATION`; `""` = off). The next round is delegated only if `WB_DELEGATION` is set where its start script runs. The table:
+
+```json
+{"format": "wb-delegation/1", "matters": {
+  "candidate_adopt": {"level": "monitored", "timeout_s": 600, "expires": "2027-01-31T00:00:00+08:00",
+    "senators": [{"name": "s1", "model": "acct/model-a"}, {"name": "s2", "model": "acct/model-b"}]},
+  "draft_approve": {"level": "off"}}}
+```
+
+The matters are `candidate_adopt`, `candidate_reject`, `draft_approve` and `draft_reject`; a missing one is `off`. A `monitored` one needs all four keys, at least two different models (the text after the last `/` counts), `timeout_s` 1 to 3600 and a time zone in `expires`. An unknown key makes the table invalid; a `full` entry stops all delegated decisions.
+
+Setup writes `<root>/env/delegate.env` and `senator.env` (mode 600) and starts `senate.py`. You or your coordinator start the delegate; it uses `wb delegate show | decide | audit` with `WB_ENV_FILE=<root>/env/delegate.env`.
+
+- **Cost:** each senator call is a paid model call: at least two per submitted decision, more with retries.
+- **Revoke:** set `level` to `off` or delete the table; no restart. A review in progress ends as `revoked`; decisions in effect stay.
+- **Log:** `python3 -B workbench/delegation.py audit --ledger <root>/ledger.sqlite --run <run_id>` on the host, without a token, or the dashboard (轮次记录, 采纳审计).
+- **`senate.py` is not restarted** when it ends; the review waits until you start it again with `<root>/env/senator.env` ([how](docs/guides/resident-ev.md#9-monitored-delegation)) or decide yourself.
+- **After a delegate's decision** nothing is merged and no round starts: `resident_loop.py` prints `delegate_decided`; run `handoff_round.py` or `land.py` yourself.
+- **Same system user:** the API permissions do not stop a process of the same system user, including a delegate on the host, from editing the table or the ledger. Isolate it in a container or under another system user.
+- **Deferred:** full delegation (requesting draft changes, defer/resume, merging, starting the next round); other matters that bills reserve for the user; a trial with real-model senators (yours to do on the host after landing); candidate code can forge the full-tests comparison.
+- **User only, no interface for the delegate:** the constitution, signing bills, pushing, deleting data, changing the table.
+
 ## Experience hand-off between runs
 
 Each run has its own ledger, so lessons and open issues are carried over by hand, with the human in control. Without an import a run behaves as before, and approval rules never change.

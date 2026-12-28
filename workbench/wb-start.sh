@@ -31,6 +31,8 @@ usage() {
   WB_MODEL_V    V 终端的 nanopi --model（可选）
   WB_WORKFLOW   工作流（须在 workbench.py 的 WORKFLOWS 中登记）；未设时取 fixture.json 的 "workflow"，再默认 flywheel-v1
 
+  WB_DELEGATION         监控委托的权限表（可选；非空即启用，相对路径以当前目录为准；会调用模型并产生费用）
+
   WB_EXPERIENCE         带入新运行的经验交接包（handoff.py export 的输出；可选，需 flywheel-v2 或 v3）
   WB_EXPERIENCE_SHA256  你审阅过的交接包文件的 SHA-256（须与 WB_EXPERIENCE 同时给出）
 
@@ -166,6 +168,12 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   fi
   if [[ -n "${WB_EXPERIENCE_SHA256:-}" ]]; then args+=(--import-sha256 "$WB_EXPERIENCE_SHA256"); fi
 
+  if [[ -n "${WB_DELEGATION:-}" ]]; then
+    local table="$WB_DELEGATION"
+    [[ "$table" == /* ]] || table="$PWD/$table"
+    args+=(--delegation "$table")
+  fi
+
   absolute_container_settings
   local out=""
   if ! out="$(cd "$SCRIPT_DIR" && python3 -B "$SETUP" "${args[@]}" 2>&1)"; then
@@ -189,6 +197,9 @@ sys.exit(0 if runner_code.docker_available(sys.argv[1]) else 1)' "$image" >/dev/
   echo "终端 1 (E): $root/E/run.sh"
   echo "终端 2 (V): $root/V/run.sh"
   echo "Dashboard: $dash"
+  if [[ -n "${WB_DELEGATION:-}" ]]; then
+    echo "监控委托: 代理人用 $root/env/delegate.env；senator 日志 $root/senate.log（senate.py 结束后不会自动重启）"
+  fi
   echo "观察者 token: 运行 cat $root/observer.token 获取（脚本不打印 token 值）"
   awk '/^container [EV] \(docker run\):$/ {print; getline; print} /^container [EV]: not generated: / {print}' <<<"$out"
   grep '^WARNING' <<<"$out" || true

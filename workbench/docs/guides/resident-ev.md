@@ -234,7 +234,7 @@ read the env file through `WB_ENV_FILE`, so a switch needs no restart.
 until the current run's wrap-up is `approved` and `ROOT/next-task` holds `TASK.next.md` and `bundle.json`. Then
 it hands over, runs `<runs>/next-start-<run_id>.sh`, waits up to 15 s for the new run's server and switches. A
 killed or interrupted loop can simply be run again; a handoff or start that was running goes on by itself.
-**Adoption and draft approval stay with the human**, in V's TUI. Steps are in `DIR/loop-record.jsonl`.
+**Adoption and draft approval stay with the human**, in V's TUI, unless you enabled delegation (section 9). Steps are in `DIR/loop-record.jsonl`.
 
 | Exit status / message | Meaning |
 |---|---|
@@ -257,3 +257,74 @@ The `run.sh` written by `resident_loop.py` does **not** set `TMPDIR`. A terminal
 must pass (exit 0); `wb stage` and `wb record timing` work as in the README.
 
 Behaviour with a real nanopi across several rounds is untested; the tests use fake handoff and start scripts.
+
+## 9. Monitored delegation
+
+Off by default. An agent that you or your coordinator start (the delegate) may decide on a candidate or a next-task
+draft. Two senators, `nanopi -p` calls with different models, review each decision; it takes effect only if neither
+opposes and at least one approves. You can still decide in V's TUI at any time, which ends a review in progress.
+
+**Enable.** Write the permission table and start the run with it:
+
+```json
+{"format": "wb-delegation/1", "matters": {
+  "candidate_adopt": {"level": "monitored", "timeout_s": 600, "expires": "2027-01-31T00:00:00+08:00",
+    "senators": [{"name": "s1", "model": "acct/model-a"}, {"name": "s2", "model": "acct/model-b"}]},
+  "draft_approve": {"level": "off"}}}
+```
+
+```sh
+WB_DELEGATION=/path/table.json ./wb-start.sh TASK
+python3 -B resident_setup.py --root ROOT --delegation /path/table.json   # default $WB_DELEGATION; "" = off
+```
+
+- Matters: `candidate_adopt`, `candidate_reject`, `draft_approve`, `draft_reject`; a missing one is `off`.
+- A `monitored` matter needs all four keys: 1 to 16 `senators` in order, with at least two different models (the text
+  after the last `/` counts); `timeout_s` 1 to 3600 per call; `expires` with a time zone.
+- An unknown key makes the table invalid; a `full` entry stops all delegated decisions.
+- With `--url`, that server must itself run with `WB_DELEGATION` (an absolute path).
+- The next round is delegated only if `WB_DELEGATION` is set where its start script runs (section 8: in the
+  environment of `resident_loop.py run`).
+
+Setup writes `ROOT/env/delegate.env` and `ROOT/env/senator.env` (mode 600) and starts `senate.py` (log
+`ROOT/senate.log`). Give the delegate only its own file:
+
+```sh
+export WB_ENV_FILE=ROOT/env/delegate.env
+wb delegate show      # the pending matter, its material and the evidence ids that may be cited
+wb delegate decide --json '{"matter":M,"sha256":H,"reason":T,"basis":T,"evidence":[ID]}' --key K
+```
+
+After two failed reviews, or when no senator is left, the matter is yours.
+
+**Cost.** Each senator call is a paid model call: at least two per submitted decision, more with retries.
+
+**Revoke.** Set `level` to `off` or delete the table; no restart is needed. A review in progress ends as `revoked`;
+decisions already in effect stay.
+
+**Read the log** on the host, without a token, or in the dashboard (轮次记录, 采纳审计):
+
+```sh
+python3 -B REPO/workbench/delegation.py audit --ledger ROOT/ledger.sqlite --run RUN_ID
+```
+
+**When `senate.py` has ended** nothing restarts it, and the review waits. Start it again yourself, or decide yourself:
+
+```sh
+(set -a; . ROOT/env/senator.env; set +a; exec python3 -B REPO/workbench/senate.py)   # plus your --nanopi-bin PATH
+```
+
+`--stop` does not know a `senate.py` started by hand: end it with Ctrl-C.
+
+**After a delegate's decision** nothing is merged and no round starts. `resident_loop.py run` prints
+`delegate_decided`; run `handoff_round.py` or `land.py` yourself.
+
+**Limits**
+
+- The API permissions do not stop a process of the same system user, including a delegate on the host, from editing
+  the table or the ledger. Isolate it in a container or under another system user.
+- Deferred: full delegation (requesting draft changes, defer/resume, merging, starting the next round); other matters
+  that bills reserve for the user; a trial with real-model senators, which you do on the host after landing; candidate
+  code can forge the full-tests comparison (`full_tests`).
+- User only, with no interface for the delegate: the constitution, signing bills, pushing, deleting data and changing
+  the permission table.

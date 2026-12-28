@@ -480,7 +480,8 @@ def cmd_check(args):
 
 
 def human_decision(ledgers, run_id, candidate_sha):
-    """采纳, 驳回 or None, from the first ledger holding this candidate of this run. Policy is not the human."""
+    """采纳, 驳回 or None, from the first ledger holding this candidate of this run. Neither policy nor a
+    delegate is the human."""
     for path in ledgers:
         with open_ledger(path) as db:
             run = read_run(db, run_id)
@@ -490,7 +491,8 @@ def human_decision(ledgers, run_id, candidate_sha):
         if not any(kind == "candidate_ready" and p.get("sha256") == candidate_sha for _, kind, _, p in events):
             continue
         return next((DECISIONS[kind] for _, kind, actor, p in reversed(events)
-                     if kind in DECISIONS and actor != "policy" and p.get("candidate_sha256") == candidate_sha), None)
+                     if kind in DECISIONS and actor not in ("policy", "delegate")
+                     and p.get("candidate_sha256") == candidate_sha), None)
     raise WatchError("source_not_found", f"run {run_id} or its recorded candidate is in none of the ledgers")
 
 

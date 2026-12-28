@@ -4,6 +4,7 @@
 Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $WB_HOST] [--fixture textstats]
                                      [--max-candidates 3] [--workflow flywheel-v1] [--model-e NAME] [--model-v NAME] [--nanopi-bin nanopi]
                                      [--adopt-policy FILE] [--import-experience FILE --import-sha256 H]
+                                     [--delegation FILE]
   - starts workbench.py (or reuses --url with WB_ADMIN_TOKEN set) and creates one `code` run
     with human_gate=v_relay: the human answers adopt/reject in V's TUI and V records it (relayed, unverified)
   - --workflow flywheel-v1: the run follows the flywheel workflow (E plan_ready before each candidate, V strategy/
@@ -22,6 +23,10 @@ Setup:  python3 -B resident_setup.py --root DIR [--port 0 | --url URL] [--host $
   - ROOT/observer.token (mode 600): the dashboard observer token
   - ROOT/E/.nanopi/config.toml, ROOT/V/.nanopi/config.toml: one [[watch]] each (wb inbox --watch)
   - starts the scripted runner loop (worker.py runner) in the background
+  - --delegation FILE (default $WB_DELEGATION; "" = off): monitored delegation under the table FILE. The server gets it,
+    ROOT/env/delegate.env and ROOT/env/senator.env (mode 600: WB_URL, WB_TOKEN) are written, and senate.py runs in the
+    background (log ROOT/senate.log). It calls models, which costs money, and is not restarted if it ends. With --url
+    the server must have delegation enabled itself
   - ROOT/pids (JSON) records the server URL and the started processes for --stop
   - prints the two TUI launch commands, the trust step, the dashboard URL and the observer token location.
   - prints a `docker run` command per role that starts its TUI in a container, or why there is none, and writes the
@@ -48,6 +53,7 @@ WB = os.path.join(HERE, "wb")
 WORKER = os.path.join(HERE, "worker.py")
 SKILL = os.path.join(HERE, "skill", "workbench")
 SERVER = os.path.join(HERE, "workbench.py")
+SENATE = os.path.join(HERE, "senate.py")
 RUNNER_INTERVAL = 2
 WATCH_INTERVAL = "30s"
 WATCH_NOTIFY = "Workbench has {count} new work item(s); run `wb next`."
@@ -247,6 +253,8 @@ def setup(args):
             experience = load_experience(args.import_experience, args.import_sha256)
         except (ValueError, RecursionError) as e:
             sys.exit(f"experience_invalid: {e}")
+    delegation = os.environ.get("WB_DELEGATION", "") if args.delegation is None else args.delegation
+    delegation = delegation and os.path.abspath(delegation)
     for d in ("env", "E", "V"):
         os.makedirs(os.path.join(root, d), exist_ok=True)
     os.chmod(os.path.join(root, "env"), 0o700)
@@ -261,14 +269,16 @@ def setup(args):
         server = subprocess.Popen([sys.executable, "-B", SERVER, os.path.join(root, "ledger.sqlite"), str(args.port), args.host],
                                   stdout=subprocess.PIPE, stderr=open(os.path.join(root, "server.log"), "w"),
                                   text=True, cwd=HERE, start_new_session=True,
-                                  env={**os.environ, "WB_ADMIN_TOKEN": admin})
+                                  env={**os.environ, "WB_ADMIN_TOKEN": admin,
+                                       **({"WB_DELEGATION": delegation}
+                                          if delegation or "WB_DELEGATION" in os.environ else {})})
         port = server.stdout.readline().strip()
         if not port.isdigit():
             server.kill()
             sys.exit(f"workbench server did not start; see {os.path.join(root, 'server.log')}")
         base, server_pid = f"http://{args.host}:{port}", server.pid
 
-    runner = None
+    runner = senate = None
     try:
         created = call(base, "POST", "/runs",
                        {"kind": "code", "fixture": args.fixture, "max_candidates": args.max_candidates,
@@ -278,6 +288,12 @@ def setup(args):
                         **({"workflow": args.workflow} if args.workflow else {})}, token=admin)
         run_id, tokens, watch = created["run_id"], created["tokens"], created["watch_tokens"]
         observer = created["observer_token"]
+        extra = {role: created.get(role + "_token") for role in ("delegate", "senator")} if delegation else {}
+        if not all(extra.values()):
+            if server is not None:
+                server.kill()
+            sys.exit("delegation: the server's response has no delegate_token and senator_token; "
+                     "is WB_DELEGATION set for that server?")
 
         path_value = f"{HERE}{os.pathsep}{os.environ.get('PATH', '')}"  # expanded now: readable without a shell
         for role in ("E", "V"):
@@ -297,11 +313,22 @@ def setup(args):
         runner = subprocess.Popen([sys.executable, "-B", os.path.abspath(__file__), "--runner-loop", root],
                                   stdin=subprocess.DEVNULL, stdout=open(os.path.join(root, "runner.log"), "w"),
                                   stderr=subprocess.STDOUT, env=runner_env, start_new_session=True)
+        if delegation:
+            for role, token in extra.items():
+                write_private(os.path.join(root, "env", f"{role}.env"),
+                              f"WB_URL={shlex.quote(base)}\nWB_TOKEN={shlex.quote(token)}\n")
+            senate_env = scrubbed_env({"WB_URL": base, "WB_TOKEN": extra["senator"],
+                                       **{k: v for k, v in os.environ.items() if k == "NANOPI_PROFILE"}})
+            # in the caller's directory: a relative --nanopi-bin means the same to both
+            senate = subprocess.Popen([sys.executable, "-B", SENATE, f"--nanopi-bin={args.nanopi_bin}"],
+                                      stdin=subprocess.DEVNULL, stdout=open(os.path.join(root, "senate.log"), "w"),
+                                      stderr=subprocess.STDOUT, env=senate_env, start_new_session=True)
         with open(os.path.join(root, "pids"), "w") as f:
             json.dump({"url": base, "run": run_id, "server": server_pid, "runner": runner.pid,
+                       **({"senate": senate.pid} if senate else {}),
                        "started_by_setup": server_pid is not None, **namespace_info()}, f, indent=2)
     except Exception:
-        for p in (runner, server):
+        for p in (senate, runner, server):
             if p is not None and p.poll() is None:
                 p.kill()
         raise
@@ -317,6 +344,9 @@ def setup(args):
     print(f"env files:  {root}/env/E.env, {root}/env/V.env (mode 600)")
     print(f"workdirs:   {root}/E, {root}/V (each .nanopi/config.toml with one [[watch]])")
     print(f"runner:     pid {runner.pid} (log {root}/runner.log)")
+    if delegation:
+        print(f"delegation: table {delegation}; {root}/env/delegate.env, {root}/env/senator.env (mode 600)")
+        print(f"senators:   pid {senate.pid} (log {root}/senate.log); not restarted if it ends")
     print()
     print("launch E (terminal 1):")
     print("  " + launch("E", args.model_e))
@@ -333,7 +363,9 @@ def setup(args):
     print(f"stop:       python3 -B {os.path.abspath(__file__)} --stop {root}")
     models = {"E": args.model_e, "V": args.model_v}
     container_cmd.report(root, HERE, base, args.nanopi_bin,
-                         lambda role, program: launch(role, models[role], shlex.quote(program)))
+                         lambda role, program: launch(role, models[role], shlex.quote(program)),
+                         secret=[delegation, *(os.path.join(root, "env", r + ".env") for r in ("delegate", "senator"))]
+                         if delegation else [])
     return 0
 
 
@@ -370,7 +402,8 @@ def stop(root, force=False):
         if not force:
             sys.exit(f"{problem}；未发送任何信号，保留 pids 文件。确要停止请加 --force。")
         print(f"警告: {problem}；因 --force 仍然停止。")
-    targets = [("runner", pids.get("runner"), "--runner-loop"), ("server", pids.get("server"), SERVER)]
+    targets = [("senate", pids.get("senate"), SENATE), ("runner", pids.get("runner"), "--runner-loop"),
+               ("server", pids.get("server"), SERVER)]
     state = {}  # name -> "stopped" | "foreign" (alive, not ours) | "missing" (not visible here)
     for name, pid, marker in targets:
         if not pid:
@@ -394,6 +427,8 @@ def stop(root, force=False):
         print(f"stopped {name} pid {pid}")
 
     own_server = bool(pids.get("server"))  # false with --url: that server is not ours and may stay up
+    # senate.py may have ended by itself; only without a runner found here may it be running elsewhere
+    lost = [n for n in ("runner", "senate") if state.get(n) == "missing" and state.get("runner") != "stopped"]
     up = server_up(pids) if own_server or state.get("runner") != "stopped" else None
     problems = [f"{name} pid {pids[name]} 存活但不是本次启动的进程（未发送任何信号）"
                 for name, what in state.items() if what == "foreign"]
@@ -406,14 +441,16 @@ def stop(root, force=False):
         down = up is False or (up is None and state.get("server") == "stopped")
     else:
         down = up is False
-    if state.get("runner") == "missing" and not down:
-        problems.append(f"本环境找不到 runner pid {pids['runner']}，无法确认它已停止")
+    if not down:
+        problems += [f"本环境找不到 {n} pid {pids[n]}，无法确认它已停止" for n in lost]
     if problems:
         sys.exit("未能确认已停止，保留 pids 文件: " + path + "\n  - " + "\n  - ".join(problems) +
                  "\n进程可能是在宿主机或另一个容器中启动的：请在启动它的终端环境中执行 stop。")
 
     if state.get("runner") == "missing":
         print(f"警告: 本环境找不到 runner pid {pids['runner']}，无法核实；若它在其他环境中运行，请到该环境结束它。")
+    if state.get("senate") == "missing":
+        print(f"警告: 本环境找不到 senate pid {pids['senate']}（可能已自行结束）。")
     os.remove(path)
     if "stopped" not in state.values():
         print("进程已不存在，已清理 pids 文件（run data kept in " + root + ")")
@@ -445,6 +482,8 @@ def main(argv=None):
     ap.add_argument("--model-e", default=None, help="nanopi --model for the E TUI")
     ap.add_argument("--model-v", default=None, help="nanopi --model for the V TUI")
     ap.add_argument("--nanopi-bin", default="nanopi")
+    ap.add_argument("--delegation", default=None, metavar="FILE",
+                    help="permission table for monitored delegation (default $WB_DELEGATION; \"\" = off)")
     ap.add_argument("--stop", metavar="ROOT", help="stop the processes of a setup")
     ap.add_argument("--force", action="store_true", help="with --stop: stop even while a wrap-up is unfinished")
     ap.add_argument("--runner-loop", metavar="ROOT", help=argparse.SUPPRESS)

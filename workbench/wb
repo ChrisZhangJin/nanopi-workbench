@@ -31,6 +31,12 @@ Post-adoption wrap-up (flywheel-v3, V only; the steps are in the V5 contract):
   wb wrapup propose --json '{"items":[SOURCE],"exclude":[],"proposal":{...}}' --key item-<id>
   wb wrapup decide --json '{"decision":D,"human_reply":T,"reason":T,"draft_sha256":H,"bundle_sha256":H}' --key item-<id>
       D: approve, reject, revise (revise may add "goal": {"title":T,"body":T}); only after the human answered in V's TUI.
+Monitored delegation (the delegate's token only; runs created with WB_DELEGATION set on the server):
+  wb delegate show                             what the table allows, and the pending matter with its material and evidence ids
+  wb delegate decide --json '{"matter":M,"sha256":H,"reason":T,"basis":T,"evidence":[ID]}' --key K
+      M: candidate_adopt, candidate_reject, draft_approve, draft_reject. Starts a review by two senators; the decision
+      takes effect only if they let it pass. After a failed review, change the decision or the reason (once per matter).
+  wb delegate audit                            every record of this run's delegation, in order
 Shared area (docs/guides/shared-area.md):
   wb record task                               the run's task, state and event history (no payloads, no chat)
   wb record experiments                        one record per attempt: plan, change, evidence, verdict, decision
@@ -334,6 +340,12 @@ def main(argv=None):
         ws = wu.add_parser(name, help=text)
         ws.add_argument("--json", dest="payload", required=True, help="request as a JSON object (without key)")
         ws.add_argument("--key", required=True)
+    dg = sub.add_parser("delegate", help="monitored delegation (delegate)").add_subparsers(dest="step", required=True)
+    dg.add_parser("show", help="the table's state and the pending matter")
+    dd = dg.add_parser("decide", help="submit a decision for review")
+    dd.add_argument("--json", dest="payload", required=True, help="request as a JSON object (without key)")
+    dd.add_argument("--key", required=True)
+    dg.add_parser("audit", help="the audit log of this run")
     co = sub.add_parser("checkout")
     co.add_argument("dir")
     sub.add_parser("tmpdir", help="print the temporary directory of this run and role (created if missing)")
@@ -444,14 +456,16 @@ def main(argv=None):
         emit(request("POST", "/retrospective", {**payload, "key": args.key}))
     elif args.cmd == "wrapup" and args.step == "show":
         emit(request("GET", "/wrapup"))
-    elif args.cmd == "wrapup":
+    elif args.cmd == "delegate" and args.step != "decide":
+        emit(request("GET", "/delegate" if args.step == "show" else "/delegate/audit"))
+    elif args.cmd in ("wrapup", "delegate"):
         try:
             payload = json.loads(args.payload)
         except ValueError as e:
             fail(f"--json is not valid JSON: {e}")
         if not isinstance(payload, dict):
             fail("--json must be a JSON object")
-        emit(request("POST", f"/wrapup/{args.step}", {**payload, "key": args.key}))
+        emit(request("POST", f"/{args.cmd}/{args.step}", {**payload, "key": args.key}))
     elif args.cmd == "submit":
         try:
             payload = json.loads(args.payload)
