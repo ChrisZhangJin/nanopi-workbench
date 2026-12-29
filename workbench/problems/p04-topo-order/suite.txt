@@ -1,0 +1,38 @@
+import unittest
+from topo import CycleError, layers, order
+
+
+class TopoTests(unittest.TestCase):
+    def test_smallest_available_first(self):
+        deps = {"b": ["a"], "c": [], "a": []}
+        self.assertEqual(order(deps), ["a", "b", "c"])
+        self.assertEqual(order({"z": ["m", "m"], "d": []}), ["d", "m", "z"])
+
+    def test_layers_and_generators(self):
+        self.assertEqual(layers({"d": iter(["b", "a"]), "b": iter(["a"]), "c": iter([])}),
+                         [["a", "c"], ["b"], ["d"]])
+        self.assertEqual(layers({}), [])
+        self.assertEqual(order({}), [])
+
+    def test_input_unchanged(self):
+        deps = {"b": ["a", "a"]}
+        order(deps)
+        layers(deps)
+        self.assertEqual(deps, {"b": ["a", "a"]})
+
+    def test_cycle_only_and_direction(self):
+        deps = {"a": ["q"], "q": ["s"], "s": ["r"], "r": ["q"], "t": []}
+        for function in (order, layers):
+            with self.assertRaises(CycleError) as caught:
+                function(deps)
+            self.assertEqual(caught.exception.cycle, ["q", "s", "r"])
+
+    def test_self_dependency(self):
+        with self.assertRaises(ValueError) as caught:
+            order({"x": ["x"], "y": ["x"]})
+        self.assertEqual(caught.exception.cycle, ["x"])
+
+    def test_long_chain(self):
+        deps = {"n%05d" % i: ["n%05d" % (i + 1)] for i in range(4999)}
+        self.assertEqual(order(deps)[0], "n04999")
+        self.assertEqual(len(layers(deps)), 5000)

@@ -1,0 +1,56 @@
+import unittest
+from ttlcache import TTLCache
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 0
+        self.cache = TTLCache(2, lambda: self.now)
+
+    def test_capacity_validation(self):
+        for bad in (0, -1, 1.5):
+            with self.assertRaises(ValueError):
+                TTLCache(bad, lambda: 0)
+
+    def test_recency_and_contains(self):
+        self.cache.put("a", None)
+        self.cache.put("b", 2)
+        self.assertIn("a", self.cache)
+        self.assertEqual(self.cache.keys(), ["a", "b"])
+        self.assertIsNone(self.cache.get("a", 7))
+        self.cache.put("c", 3)
+        self.assertEqual(self.cache.keys(), ["a", "c"])
+
+    def test_expiry_boundary_and_reset(self):
+        self.cache.put("a", 1, ttl=5)
+        self.now = 4
+        self.assertEqual(self.cache.get("a"), 1)
+        self.now = 5
+        self.assertEqual(self.cache.get("a", "gone"), "gone")
+        self.assertEqual(len(self.cache), 0)
+        self.cache.put("b", 1, ttl=1)
+        self.cache.put("b", 2)
+        self.now = 100
+        self.assertEqual(self.cache.get("b"), 2)
+
+    def test_bad_ttl_changes_nothing(self):
+        self.cache.put("a", 1)
+        self.cache.put("b", 2)
+        for ttl in (0, -3):
+            with self.assertRaises(ValueError):
+                self.cache.put("a", 9, ttl=ttl)
+        self.assertEqual(self.cache.keys(), ["a", "b"])
+        self.assertEqual(self.cache.get("a"), 1)
+
+    def test_update_when_full_evicts_nothing(self):
+        self.cache.put("a", 1)
+        self.cache.put("b", 2)
+        self.cache.put("a", 3)
+        self.assertEqual(self.cache.keys(), ["b", "a"])
+
+    def test_expired_entries_go_before_live_ones(self):
+        self.cache.put("old", 1)
+        self.cache.put("short", 2, ttl=1)
+        self.now = 2
+        self.cache.put("new", 3)
+        self.assertEqual(self.cache.keys(), ["old", "new"])

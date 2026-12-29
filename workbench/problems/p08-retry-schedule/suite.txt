@@ -1,0 +1,37 @@
+import unittest
+from retry import parse_retry_after, schedule
+
+
+class RetryTests(unittest.TestCase):
+    def test_counts_and_cap(self):
+        self.assertEqual(schedule(1, 1), [])
+        self.assertEqual(schedule(5, 1), [1, 2, 4, 8])
+        self.assertEqual(schedule(5, 1, cap=3), [1, 2, 3, 3])
+        self.assertEqual(schedule(4, 5, cap=0), [0, 0, 0])
+
+    def test_hints_beat_the_cap(self):
+        self.assertEqual(schedule(4, 1, cap=3, hints={0: 10, 2: 1, 9: 99}), [10, 2, 3])
+
+    def test_budget(self):
+        self.assertEqual(schedule(6, 1, budget=7), [1, 2, 4])
+        self.assertEqual(schedule(6, 1, budget=6), [1, 2])
+        self.assertEqual(schedule(6, 1, budget=8, hints={1: 20}), [1])
+
+    def test_large_attempts(self):
+        delays = schedule(10000, 1.0, factor=10.0, cap=60)
+        self.assertEqual((len(delays), delays[-1]), (9999, 60))
+
+    def test_validation(self):
+        for args, kw in (((0, 1), {}), ((2.0, 1), {}), ((2, -1), {}), ((2, 1), {"factor": 0.5}),
+                         ((2, 1), {"cap": -1}), ((2, 1), {"budget": -1}), ((2, 1), {"hints": {0: -1}})):
+            with self.assertRaises(ValueError, msg=(args, kw)):
+                schedule(*args, **kw)
+
+    def test_retry_after(self):
+        self.assertEqual(parse_retry_after(" 120 ", 0), 120)
+        date = "Thu, 01 Jan 1970 00:01:40 GMT"
+        self.assertEqual(parse_retry_after(date, 40), 60)
+        self.assertEqual(parse_retry_after(date, 500), 0)
+        for bad in ("", "-1", "1.5", "\u0661", "soon", "Mon, 30 Feb 2026 00:00:00 GMT",
+                    "Thu, 01 Jan 1970 00:01:40 +0800", "Thursday, 01-Jan-70 00:01:40 GMT"):
+            self.assertIsNone(parse_retry_after(bad, 0), repr(bad))

@@ -1,0 +1,48 @@
+import unittest
+from globmatch import match
+
+
+class GlobTests(unittest.TestCase):
+    def check(self, pattern, yes=(), no=()):
+        for path in yes:
+            self.assertTrue(match(pattern, path), (pattern, path))
+        for path in no:
+            self.assertFalse(match(pattern, path), (pattern, path))
+
+    def test_star_stays_in_segment(self):
+        self.check("src/*.py", ["src/a.py", "src/b.c.py"], ["src/x/a.py", "src/a.pyc"])
+        self.check("a?c", ["abc"], ["a/c", "ac", "ABC"])
+        self.check("a**b", ["ab", "axxb"], ["a/b"])
+
+    def test_double_star(self):
+        self.check("a/**/b", ["a/b", "a/x/b", "a/x/y/b"], ["a/xb", "b"])
+        self.check("a/**", ["a", "a/x/y"], ["ab"])
+        self.check("**/t", ["t", "p/q/t"], ["pt"])
+
+    def test_classes(self):
+        self.check("[a-c]x", ["bx"], ["dx", "-x"])
+        self.check("[!a-c]", ["d"], ["a", "/"])
+        self.check("[]a]", ["]", "a"], ["b"])
+        self.check("[!]]", ["a"], ["]"])
+        self.check("[-a]", ["-", "a"], ["b"])
+        self.check("[a-]", ["-", "a"], ["b"])
+        self.check("[z-a]", no=["a", "m", "z"])
+        self.check("[ab", ["[ab"], ["a"])
+        self.check("[\\]", ["\\"], ["]"])
+
+    def test_escapes(self):
+        self.check("\\*\\?", ["*?"], ["ab"])
+        self.check("\\[a]", ["[a]"], ["a"])
+        self.check("x\\", ["x\\"], ["x"])
+
+    def test_hidden_names(self):
+        self.check("*", no=[".env"])
+        self.check("?env", no=[".env"])
+        self.check("[.]env", no=[".env"])
+        self.check(".*", [".env"], ["env"])
+        self.check("\\.env", [".env"])
+
+    def test_double_star_skips_hidden(self):
+        self.check("**/c", no=[".git/c", "a/.b/c"])
+        self.check("a/**", no=["a/.x", "a/b/.x"])
+        self.check("a/**/.b/**/c", ["a/.b/c", "a/q/.b/r/c"], ["a/.q/.b/c"])

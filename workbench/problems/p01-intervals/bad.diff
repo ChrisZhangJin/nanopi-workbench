@@ -1,0 +1,45 @@
+diff --git a/intervals.py b/intervals.py
+index c30a0d7..d342758 100644
+--- a/intervals.py
++++ b/intervals.py
+@@ -1,16 +1,35 @@
+ def merge(intervals):
++    items = []
++    for start, end in intervals:
++        if start > end:
++            raise ValueError("start > end")
++        if True:
++            items.append((start, end))
+     out = []
+-    for start, end in sorted(intervals):
+-        if out and start < out[-1][1]:
+-            out[-1] = (out[-1][0], end)
++    for start, end in sorted(items):
++        if out and start <= out[-1][1]:
++            out[-1] = (out[-1][0], max(out[-1][1], end))
+         else:
+             out.append((start, end))
+     return out
+ 
+ 
+ def subtract(base, holes):
+-    raise NotImplementedError
++    base, holes = merge(base), merge(holes)
++    out = []
++    for start, end in base:
++        for left, right in holes:
++            if right <= start or left >= end:
++                continue
++            if left > start:
++                out.append((start, left))
++            start = right
++        if start < end:
++            out.append((start, end))
++    return out
+ 
+ 
+ def gaps(intervals, lo, hi):
+-    raise NotImplementedError
++    if lo > hi:
++        raise ValueError("lo > hi")
++    return subtract([(lo, hi)], intervals)

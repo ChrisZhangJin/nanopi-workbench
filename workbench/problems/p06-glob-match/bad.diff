@@ -1,0 +1,69 @@
+diff --git a/globmatch.py b/globmatch.py
+index d244a15..9181a2f 100644
+--- a/globmatch.py
++++ b/globmatch.py
+@@ -1,5 +1,62 @@
+-from fnmatch import fnmatch
++import re
++from functools import lru_cache
++
++
++def _segment(pattern):
++    out, i, n = [], 0, len(pattern)
++    while i < n:
++        c = pattern[i]
++        i += 1
++        if c == "*":
++            out.append(".*")
++        elif c == "?":
++            out.append(".")
++        elif c == "\\" and i < n:
++            out.append(re.escape(pattern[i]))
++            i += 1
++        elif c == "[":
++            negate = pattern.startswith("!", i)
++            start = i + negate
++            end = pattern.find("]", start + 1)
++            if end < 0:
++                out.append(re.escape(c))
++                continue
++            body, items, j = pattern[start:end], [], 0
++            while j < len(body):
++                if j + 2 < len(body) and body[j + 1] == "-":
++                    if body[j] <= body[j + 2]:
++                        items.append(re.escape(body[j]) + "-" + re.escape(body[j + 2]))
++                    j += 3
++                else:
++                    items.append(re.escape(body[j]))
++                    j += 1
++            if items:
++                out.append(("[^" if negate else "[") + "".join(items) + "]")
++            else:
++                out.append("." if negate else "(?!)")
++            i = end + 1
++        else:
++            out.append(re.escape(c))
++    return "".join(out)
++
++
++def _one(pattern, name):
++    if name.startswith(".") and not pattern.startswith((".", "\\.")):
++        return False
++    return re.fullmatch(_segment(pattern), name, re.S) is not None
+ 
+ 
+ def match(pattern, path):
+-    return fnmatch(path, pattern)
++    pats, names = pattern.split("/"), path.split("/")
++
++    @lru_cache(maxsize=None)
++    def walk(i, j):
++        if i == len(pats):
++            return j == len(names)
++        if pats[i] == "**":
++            if walk(i + 1, j):
++                return True
++            return j < len(names) and walk(i, j + 1)
++        return j < len(names) and _one(pats[i], names[j]) and walk(i + 1, j + 1)
++
++    return walk(0, 0)

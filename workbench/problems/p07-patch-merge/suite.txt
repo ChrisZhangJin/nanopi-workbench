@@ -1,0 +1,42 @@
+import unittest
+from mergepatch import diff, merge_patch
+
+
+class MergeTests(unittest.TestCase):
+    def test_merge_rules(self):
+        self.assertEqual(merge_patch({"a": 1, "b": {"c": 2, "d": 3}}, {"b": {"c": None}, "z": None}),
+                         {"a": 1, "b": {"d": 3}})
+        self.assertEqual(merge_patch({"a": [1]}, {"a": {"x": None, "y": 1}}), {"a": {"y": 1}})
+        self.assertEqual(merge_patch({}, {"a": {"b": {"c": None}}}), {"a": {"b": {}}})
+        self.assertEqual(merge_patch({"a": 1}, {"a": [None]}), {"a": [None]})
+        self.assertIsNone(merge_patch({"a": 1}, None))
+
+    def test_no_sharing_or_mutation(self):
+        target, patch = {"keep": [1], "d": {"l": []}}, {"new": [{"q": 1}]}
+        out = merge_patch(target, patch)
+        out["keep"].append(2)
+        out["d"]["l"].append(2)
+        out["new"][0]["q"] = 2
+        self.assertEqual((target, patch), ({"keep": [1], "d": {"l": []}}, {"new": [{"q": 1}]}))
+        fresh = {"a": [[1]]}
+        diff({}, fresh)["a"][0].append(2)
+        self.assertEqual(fresh, {"a": [[1]]})
+
+    def test_minimal_diff(self):
+        old = {"a": 1, "b": {"c": 2, "d": None}, "e": 5}
+        new = {"a": 1, "b": {"c": 3, "d": None}}
+        self.assertEqual(diff(old, new), {"b": {"c": 3}, "e": None})
+        self.assertEqual(diff(new, new), {})
+        self.assertEqual(diff([1], {"a": 1}), {"a": 1})
+
+    def test_types_matter(self):
+        for before, after in ((1, True), (0, False), (1, 1.0), ([1], [True]), ([{"k": 0}], [{"k": False}])):
+            patch = diff({"v": before}, {"v": after})
+            self.assertEqual(repr(patch), repr({"v": after}))
+
+    def test_unexpressible_none(self):
+        for old, new in (({}, {"a": None}), ({"a": 1}, {"a": None}), ({}, {"a": {"b": {"c": None}}}),
+                         (5, {"a": None})):
+            with self.assertRaises(ValueError):
+                diff(old, new)
+        self.assertEqual(diff({}, {"a": [None, {"b": None}]}), {"a": [None, {"b": None}]})

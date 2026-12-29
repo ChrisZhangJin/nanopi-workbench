@@ -1,0 +1,74 @@
+diff --git a/topo.py b/topo.py
+index 6f61d59..7e41789 100644
+--- a/topo.py
++++ b/topo.py
+@@ -1,22 +1,60 @@
++import heapq
++
++
+ class CycleError(ValueError):
+     def __init__(self, cycle):
+         super().__init__("cycle: " + " -> ".join(cycle))
+         self.cycle = cycle
+ 
+ 
++def _graph(deps):
++    graph = {node: set(before) for node, before in deps.items()}
++    for before in list(graph.values()):
++        for node in before:
++            graph.setdefault(node, set())
++    return graph
++
++
++def _find_cycle(graph, left):
++    node, path, seen = min(left), [], {}
++    while node not in seen:
++        seen[node] = len(path)
++        path.append(node)
++        node = min(graph[node] & left)
++    cycle = path[seen[node]:]
++    at = cycle.index(min(cycle))
++    return cycle[at:] + cycle[:at]
++
++
+ def order(deps):
++    graph = _graph(deps)
++    after = {node: [] for node in graph}
++    waiting = {node: len(before) for node, before in graph.items()}
++    for node, before in graph.items():
++        for dep in before:
++            after[dep].append(node)
++    ready = [node for node in graph if not waiting[node]]
++    heapq.heapify(ready)
+     out = []
+-
+-    def visit(node):
+-        if node not in out:
+-            for dep in deps.get(node, ()):
+-                visit(dep)
++    while ready:
++        batch, ready = sorted(ready), []
++        for node in batch:
+             out.append(node)
+-
+-    for node in deps:
+-        visit(node)
++            for nxt in after[node]:
++                waiting[nxt] -= 1
++                if not waiting[nxt]:
++                    ready.append(nxt)
++    if len(out) < len(graph):
++        raise CycleError(_find_cycle(graph, set(graph) - set(out)))
+     return out
+ 
+ 
+ def layers(deps):
+-    raise NotImplementedError
++    deps = {node: list(before) for node, before in deps.items()}
++    graph, level, out = _graph(deps), {}, []
++    for node in order(deps):
++        level[node] = 1 + max((level[d] for d in graph[node]), default=-1)
++        if level[node] == len(out):
++            out.append([])
++        out[level[node]].append(node)
++    return [sorted(x) for x in out]

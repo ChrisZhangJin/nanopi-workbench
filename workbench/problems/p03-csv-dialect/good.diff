@@ -1,0 +1,76 @@
+diff --git a/dialect.py b/dialect.py
+index bc0be26..e64a352 100644
+--- a/dialect.py
++++ b/dialect.py
+@@ -1,6 +1,69 @@
++def _check(delimiter):
++    if not isinstance(delimiter, str) or len(delimiter) != 1 or delimiter in '"\r\n':
++        raise ValueError("bad delimiter")
++
++
+ def parse(text, delimiter=","):
+-    return [line.split(delimiter) for line in text.splitlines()]
++    _check(delimiter)
++    rows, row, i, n = [], [], 0, len(text)
++
++    def ending(at):
++        if text.startswith("\n", at):
++            return 1
++        return 2 if text.startswith("\r\n", at) else 0
++
++    while i < n:
++        if not row and ending(i):
++            i += ending(i)
++            continue
++        if text[i] == '"':
++            i, parts = i + 1, []
++            while True:
++                j = text.find('"', i)
++                if j < 0:
++                    raise ValueError("unterminated quote")
++                parts.append(text[i:j])
++                if text.startswith('""', j):
++                    parts.append('"')
++                    i = j + 2
++                    continue
++                i = j + 1
++                break
++            if i < n and text[i] != delimiter and not ending(i):
++                raise ValueError("text after closing quote")
++            row.append("".join(parts))
++        else:
++            j = i
++            while j < n and text[j] != delimiter and not ending(j):
++                j += 1
++            row.append(text[i:j])
++            i = j
++        if i < n and text[i] == delimiter:
++            i += 1
++            if i == n:
++                row.append("")
++            continue
++        i += ending(i)
++        rows.append(row)
++        row = []
++    if row:
++        rows.append(row)
++    return rows
+ 
+ 
+ def dump(rows, delimiter=","):
+-    return "".join(delimiter.join(row) + "\n" for row in rows)
++    _check(delimiter)
++    out = []
++    for row in rows:
++        if not row:
++            raise ValueError("empty row")
++        if list(row) == [""]:
++            out.append('""\n')
++            continue
++        fields = []
++        for field in row:
++            if any(c in field for c in (delimiter, '"', "\r", "\n")):
++                field = '"' + field.replace('"', '""') + '"'
++            fields.append(field)
++        out.append(delimiter.join(fields) + "\n")
++    return "".join(out)

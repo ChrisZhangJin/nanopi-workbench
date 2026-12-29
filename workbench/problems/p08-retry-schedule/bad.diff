@@ -1,0 +1,49 @@
+diff --git a/retry.py b/retry.py
+index 1c92e19..4847a22 100644
+--- a/retry.py
++++ b/retry.py
+@@ -1,9 +1,40 @@
++import re
++from datetime import datetime, timezone
++
++MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
++DATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), ([0-9]{2}) ([A-Z][a-z]{2}) ([0-9]{4}) "
++                  r"([0-9]{2}):([0-9]{2}):([0-9]{2}) GMT")
++
++
+ def schedule(attempts, base, factor=2, cap=None, budget=None, hints=None):
+-    delays = [base * factor ** i for i in range(attempts)]
+-    if cap:
+-        delays = [min(d, cap) for d in delays]
++    hints = hints or {}
++    if type(attempts) is not int or attempts < 1 or base < 0 or factor < 1:
++        raise ValueError("bad arguments")
++    if any(x is not None and x < 0 for x in (cap, budget)) or any(v < 0 for v in hints.values()):
++        raise ValueError("bad arguments")
++    delays, total, raw = [], 0, base
++    for i in range(attempts - 1):
++        delay = max(raw, hints.get(i, 0))
++        delay = delay if cap is None else min(delay, cap)
++        if budget is not None and total + delay > budget:
++            break
++        delays.append(delay)
++        total += delay
++        if cap is None or raw < cap:
++            raw *= factor
+     return delays
+ 
+ 
+ def parse_retry_after(value, now):
+-    return int(value)
++    value = value.strip()
++    if re.fullmatch("[0-9]+", value):
++        return int(value)
++    m = DATE.fullmatch(value)
++    if not m or m[2] not in MONTHS:
++        return None
++    try:
++        when = datetime(int(m[3]), MONTHS.index(m[2]) + 1, int(m[1]), int(m[4]), int(m[5]), int(m[6]),
++                        tzinfo=timezone.utc)
++    except ValueError:
++        return None
++    return max(0, when.timestamp() - now)

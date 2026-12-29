@@ -446,6 +446,8 @@ python3 -B workbench/congress_watch.py report --record FILE --ledger <root>/ledg
 - Loopback by default (`WB_HOST` / `--host` for the LAN); no HTTPS.
 - The "artifacts" are the payloads of typed transitions (`acceptance_frozen`, `candidate_ready`, `evidence_ready`, `verdict`). There is no separate artifact endpoint.
 
+The method-improvement loop (`method_loop.py`, off by default, run by a human) is described in [docs/guides/method-loop.md](docs/guides/method-loop.md).
+
 ## One-command resident E/V start (`wb-start.sh`)
 
 ```sh

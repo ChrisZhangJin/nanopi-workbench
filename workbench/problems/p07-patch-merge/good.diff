@@ -1,0 +1,56 @@
+diff --git a/mergepatch.py b/mergepatch.py
+index 18233f6..dc378cd 100644
+--- a/mergepatch.py
++++ b/mergepatch.py
+@@ -1,7 +1,48 @@
++from copy import deepcopy
++
++
+ def merge_patch(target, patch):
+-    target.update(patch)
+-    return target
++    if not isinstance(patch, dict):
++        return deepcopy(patch)
++    out = deepcopy(target) if isinstance(target, dict) else {}
++    for key, value in patch.items():
++        if value is None:
++            out.pop(key, None)
++        else:
++            out[key] = merge_patch(out.get(key), value)
++    return out
++
++
++def _same(a, b):
++    if type(a) is not type(b):
++        return False
++    if isinstance(a, dict):
++        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
++    if isinstance(a, list):
++        return len(a) == len(b) and all(map(_same, a, b))
++    return a == b
++
++
++def _writable(value):
++    if isinstance(value, dict):
++        for item in value.values():
++            if item is None:
++                raise ValueError("cannot set a key to None")
++            _writable(item)
++    return deepcopy(value)
+ 
+ 
+ def diff(old, new):
+-    return {k: v for k, v in new.items() if old.get(k) != v}
++    if not (isinstance(old, dict) and isinstance(new, dict)):
++        return _writable(new)
++    out = {key: None for key in old if key not in new}
++    for key, value in new.items():
++        if key in old and _same(old[key], value):
++            continue
++        if value is None:
++            raise ValueError("cannot set a key to None")
++        if key in old and isinstance(old[key], dict) and isinstance(value, dict):
++            out[key] = diff(old[key], value)
++        else:
++            out[key] = _writable(value)
++    return out

@@ -1,0 +1,49 @@
+diff --git a/ttlcache.py b/ttlcache.py
+index 3e14aa0..e7fd453 100644
+--- a/ttlcache.py
++++ b/ttlcache.py
+@@ -3,12 +3,40 @@ from collections import OrderedDict
+ 
+ class TTLCache:
+     def __init__(self, capacity, clock):
++        if type(capacity) is not int or capacity < 1:
++            raise ValueError("capacity")
+         self.capacity, self.clock, self.data = capacity, clock, OrderedDict()
+ 
++    def _purge(self):
++        now = self.clock()
++        for key in [k for k, (_, end) in self.data.items() if end is not None and now >= end]:
++            del self.data[key]
++
+     def put(self, key, value, ttl=None):
+-        if len(self.data) >= self.capacity:
+-            self.data.popitem(last=False)
+-        self.data[key] = value
++        if ttl is not None and ttl <= 0:
++            raise ValueError("ttl")
++        end = None if ttl is None else self.clock() + ttl
++        if key not in self.data and len(self.data) >= self.capacity:
++            if len(self.data) >= self.capacity:
++                self.data.popitem(last=False)
++        self.data[key] = (value, end)
++        self.data.move_to_end(key)
+ 
+     def get(self, key, default=None):
+-        return self.data.get(key, default)
++        self._purge()
++        if key not in self.data:
++            return default
++        self.data.move_to_end(key)
++        return self.data[key][0]
++
++    def __contains__(self, key):
++        self._purge()
++        return key in self.data
++
++    def __len__(self):
++        self._purge()
++        return len(self.data)
++
++    def keys(self):
++        self._purge()
++        return list(self.data)

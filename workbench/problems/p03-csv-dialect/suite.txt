@@ -1,0 +1,34 @@
+import unittest
+from dialect import dump, parse
+
+
+class DialectTests(unittest.TestCase):
+    def test_line_endings_and_blank_lines(self):
+        self.assertEqual(parse("a,b\r\n\r\n\nc\rd,e\n"), [["a", "b"], ["c\rd", "e"]])
+        self.assertEqual(parse(""), [])
+        self.assertEqual(parse('""\n'), [[""]])
+
+    def test_quoting(self):
+        self.assertEqual(parse('"a,""b""\nc",d"e, f \n'), [['a,"b"\nc', 'd"e', " f "]])
+        for text in ('"abc', '"a"b', '"a" ,b', '"a""'):
+            with self.assertRaises(ValueError):
+                parse(text)
+
+    def test_trailing_delimiter(self):
+        self.assertEqual(parse("a,\n,"), [["a", ""], ["", ""]])
+        self.assertEqual(parse("x;", ";"), [["x", ""]])
+
+    def test_delimiter_validation(self):
+        for bad in ("", ",,", '"', "\n", "\r"):
+            with self.assertRaises(ValueError):
+                parse("a", bad)
+            with self.assertRaises(ValueError):
+                dump([["a"]], bad)
+
+    def test_dump_and_round_trip(self):
+        self.assertEqual(dump([]), "")
+        self.assertEqual(dump([["a b", "c,d", 'e"f']]), 'a b,"c,d","e""f"\n')
+        rows = [[""], ["", ""], ["\r"], ["x\ty", "\n"], ['"']]
+        self.assertEqual(parse(dump(rows, "\t"), "\t"), rows)
+        with self.assertRaises(ValueError):
+            dump([[]])

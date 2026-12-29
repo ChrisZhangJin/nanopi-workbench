@@ -1,0 +1,32 @@
+diff --git a/money.py b/money.py
+index 2164706..1585511 100644
+--- a/money.py
++++ b/money.py
+@@ -1,7 +1,25 @@
++import re
++
++
+ def parse_amount(text):
+-    return int(float(text) * 100)
++    m = re.fullmatch(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]{1,2}))?", text)
++    if not m:
++        raise ValueError(f"bad amount {text!r}")
++    sign, whole, frac = m.groups()
++    cents = int(whole) * 100 + int((frac or "").ljust(2, "0"))
++    return -cents if sign else cents
+ 
+ 
+ def split(total, weights):
++    if type(total) is not int:
++        raise TypeError("total must be int")
++    weights = list(weights)
+     whole = sum(weights)
+-    return [round(total * w / whole) for w in weights]
++    if not weights or min(weights) < 0 or whole == 0:
++        raise ValueError("bad weights")
++    sign, total = (-1, -total) if total < 0 else (1, total)
++    shares = [total * w // whole for w in weights]
++    order = sorted(range(len(weights)), key=lambda i: (-(total * weights[i] % whole), i))
++    for i in order[:total - sum(shares)]:
++        shares[i] += 1
++    return [sign * s for s in shares]
