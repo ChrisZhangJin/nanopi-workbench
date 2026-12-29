@@ -57,8 +57,10 @@ def wb_json(base, token, bindir, *args):
 
 def run_runner(base, token, bindir):
     """One pass of the scripted runner client (worker.py runner); returns the number of items handled."""
-    out = subprocess.run([sys.executable, "-B", WORKER, "runner"], capture_output=True, text=True,
-                         env=scrubbed(os.environ, base, token, bindir))
+    env = scrubbed(os.environ, base, token, bindir)
+    if "WB_DOCKER" in os.environ:  # the runner client only: which docker it calls; role wakes never get it
+        env["WB_DOCKER"] = os.environ["WB_DOCKER"]
+    out = subprocess.run([sys.executable, "-B", WORKER, "runner"], capture_output=True, text=True, env=env)
     if out.returncode != 0:
         raise SystemExit(f"runner client failed ({out.returncode}): {out.stderr.strip()}")
     return int(out.stdout.strip() or 0)

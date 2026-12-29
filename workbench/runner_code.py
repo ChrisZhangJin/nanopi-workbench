@@ -83,10 +83,11 @@ COLLECT_CODE = (
 
 def docker_argv(name, repo_dir, tests_dir, command=None, runner=None):
     """The exact container command for one suite. Network none, read-only rootfs and mounts, nobody user,
-    no capabilities, no new privileges, cpu/memory/pids caps, a small noexec tmpfs, never pulls."""
+    no capabilities, no new privileges, cpu/memory/pids caps, a small noexec tmpfs, never pulls. --init: PID 1 is
+    docker's init, which reaps orphaned processes."""
     cfg = settings(runner)
     python_path = ":".join("/work/repo" if d == "." else f"/work/repo/{d}" for d in cfg["python_path"])
-    return [docker_bin(), "run", "--rm", "--name", name, "--pull", "never",
+    return [docker_bin(), "run", "--rm", "--init", "--name", name, "--pull", "never",
             "--network", "none", "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={cfg['tmpfs_mb']}m",
             "--user", "65534:65534", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--cpus", LIMITS["cpus"], "--memory", cfg["memory"], "--memory-swap", cfg["memory"],

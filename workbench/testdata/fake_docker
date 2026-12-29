@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Test-only stand-in for the four docker commands of runner_code, used when WB_DOCKER names this file.
+`run` executes the command for real on the host, with NO isolation at all: only for the repository's own fixtures."""
+import os, re, sys
+
+FLAGS = {"--rm", "--read-only", "--init"}
+VALUED = {"--name", "--pull", "--network", "--tmpfs", "--user", "--cap-drop", "--security-opt", "--cpus", "--memory",
+          "--memory-swap", "--pids-limit", "--ulimit", "-e", "-v", "-w"}
+MOUNTS = ("/work/repo", "/work/tests")
+
+
+def die(message):
+    print(f"fake docker: {message}", file=sys.stderr)
+    sys.exit(125)
+
+
+def run(args):
+    env, mounts, workdir, i = {}, {}, None, 0
+    while i < len(args) and args[i].startswith("-"):
+        option = args[i]
+        i += 1
+        if option in FLAGS:
+            continue
+        if option not in VALUED:
+            die(f"unknown option {option!r}")
+        if i == len(args):
+            die(f"option {option} needs a value")
+        value = args[i]
+        i += 1
+        if option == "-e":
+            name, eq, text = value.partition("=")
+            if not name or not eq:
+                die(f"-e needs NAME=VALUE, not {value!r}")
+            env[name] = text
+        elif option == "-v":
+            parts = value.rsplit(":", 2)
+            if len(parts) != 3 or not parts[0] or parts[1] not in MOUNTS or parts[2] != "ro":
+                die(f"unsupported mount {value!r}")
+            mounts[parts[1]] = parts[0]
+        elif option == "-w":
+            workdir = value
+    command = args[i + 1:]  # args[i] is the image
+    if command[:1] != ["python"]:
+        die("expected IMAGE python ARGS...")
+    # one pass, so that a host path is never rewritten again; whole path components only
+    paths = re.compile(r"(?<![\w./-])(?:%s)(?![\w.-])" % "|".join(map(re.escape, MOUNTS)))
+
+    def host(text):
+        return paths.sub(lambda m: mounts.get(m[0], m[0]), text)
+
+    path = {"PATH": os.environ["PATH"]} if "PATH" in os.environ else {}
+    try:
+        if workdir is not None:
+            os.chdir(host(workdir))
+        os.execve(sys.executable, [sys.executable, *map(host, command[1:])],
+                  {**path, **{k: host(v) for k, v in env.items()}})
+    except (OSError, ValueError) as e:
+        die(e)
+
+
+def main(args):
+    if args[:1] == ["run"]:
+        run(args[1:])
+    elif len(args) == 3 and args[:2] == ["info", "--format"]:
+        return
+    elif len(args) == 5 and args[:3] == ["image", "inspect", "--format"]:
+        return
+    elif len(args) == 3 and args[:2] == ["rm", "-f"]:
+        print(args[2])
+    else:
+        die(f"unsupported command {args!r}")
+
+
+main(sys.argv[1:])
