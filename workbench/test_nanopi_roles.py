@@ -14,8 +14,20 @@ FAKE = os.path.join(HERE, "testdata", "fake_nanopi_code")
 class NanopiRolesTests(unittest.TestCase):
     def run_driver(self, root, *extra):
         import nanopi_roles
-        with contextlib.redirect_stdout(io.StringIO()):
-            return nanopi_roles.main(["--nanopi-bin", FAKE, "--root", root, *extra])
+        fake = os.path.join(HERE, "testdata", "fake_docker")
+        use_fake = os.path.isfile(fake) and os.access(fake, os.X_OK)
+        old = os.environ.get("WB_DOCKER")
+        try:
+            if use_fake:
+                os.environ["WB_DOCKER"] = os.path.abspath(fake)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return nanopi_roles.main(["--nanopi-bin", FAKE, "--root", root, *extra])
+        finally:
+            if use_fake:
+                if old is None:
+                    os.environ.pop("WB_DOCKER", None)
+                else:
+                    os.environ["WB_DOCKER"] = old
 
     def test_scrubbed_env_keeps_only_own_url_and_token(self):
         from nanopi_roles import scrubbed

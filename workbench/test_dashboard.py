@@ -41,6 +41,22 @@ class DashboardHTTP(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         global srv_port
+        fake = os.path.join(HERE, "testdata", "fake_docker")
+        if os.path.isfile(fake) and os.access(fake, os.X_OK):
+            # class cleanups also run when setUpClass fails part way
+            old, cached = os.environ.get("WB_DOCKER"), dict(runner_code._DISCOVERY_CACHE)
+
+            def restore():
+                if old is None:
+                    os.environ.pop("WB_DOCKER", None)
+                else:
+                    os.environ["WB_DOCKER"] = old
+                runner_code._DISCOVERY_CACHE.clear()
+                runner_code._DISCOVERY_CACHE.update(cached)
+
+            cls.addClassCleanup(restore)
+            os.environ["WB_DOCKER"] = os.path.abspath(fake)
+            runner_code._DISCOVERY_CACHE.clear()
         cls.dir = tempfile.TemporaryDirectory()
         workbench.Handler.ledger = Ledger(os.path.join(cls.dir.name, "d.sqlite"), admin_token=ADMIN)
         workbench.Handler.admin_token = ADMIN
