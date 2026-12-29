@@ -9,8 +9,8 @@ RUNS_DIR="${WB_RUNS_DIR:-$SCRIPT_DIR/../../workbench-runs}"
 HOST="${WB_HOST:-127.0.0.1}"
 NAME_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
 
-# 安全: 不让外部的 webhook / 管理员 token 进入运行环境
-unset WB_LARK_WEBHOOK_URL WB_ADMIN_TOKEN
+# 安全: 不让外部的 webhook / 管理员 token 进入运行环境，也不沿用替代 docker（可能没有隔离）
+unset WB_LARK_WEBHOOK_URL WB_ADMIN_TOKEN WB_DOCKER
 
 usage() {
   cat <<'EOF'

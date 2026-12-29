@@ -18,7 +18,7 @@ Usage: python3 -B nanopi_roles.py [--nanopi-bin PATH] [--root DIR] [--model NAME
 (exit 0 when awaiting_decision is reached). Artifacts: summary.json, wake-NN-ROLE/{session.jsonl,envelope.json,
 stderr.log,prompt.txt}, ws-V/ and ws-E/ (persistent per-role workspaces).
 """
-import argparse, json, os, secrets, subprocess, sys, tempfile, time
+import argparse, json, os, secrets, shutil, subprocess, sys, tempfile, time
 from workbench import call
 from nanopi_pull import inspect_session
 
@@ -147,6 +147,13 @@ def main(argv=None):
     ap.add_argument("--model-e", default=None, help="nanopi --model for E only (overrides --model)")
     ap.add_argument("--model-v", default=None, help="nanopi --model for V only (overrides --model)")
     args = ap.parse_args(argv)
+    if "WB_DOCKER" in os.environ:  # a substitute docker may not isolate: no real model's code goes near it
+        found = shutil.which(args.nanopi_bin)
+        found = found and os.path.realpath(found)
+        fakes = [os.path.realpath(os.path.join(HERE, "testdata", n)) for n in ("fake_nanopi", "fake_nanopi_code")]
+        if found not in fakes:
+            raise SystemExit("WB_DOCKER is set: only the fake nanopi of testdata/ may run with it; unset WB_DOCKER")
+        args.nanopi_bin = found  # wakes run in another directory
     root = args.root or tempfile.mkdtemp(prefix="nanopi-roles-")
     os.makedirs(root, exist_ok=True)
     bindir = os.path.join(root, "bin")

@@ -354,6 +354,7 @@ the adoption (section 8).
   the table or the ledger. Isolate it in a container or under another system user.
 - Deferred: full delegation (requesting draft changes, defer/resume; the delegate itself neither merges nor starts); other matters
   that bills reserve for the user; a trial with real-model senators, which you do on the host after landing; candidate
-  code can forge the full-tests comparison (`full_tests`).
+  code that alters the test framework or reads the recorder's keys inside the test process can still forge the
+  full-tests comparison (`full_tests`, see [forged results](runner-tests.md#forged-results)).
 - User only, with no interface for the delegate: the constitution, signing bills, pushing, deleting data and changing
   the permission table.

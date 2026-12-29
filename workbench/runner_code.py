@@ -9,7 +9,7 @@ status "inconclusive" and nothing is executed.
 After the suites the repository's own tests run once on the base and once on the candidate (evidence key full_tests,
 see fulltests.py). That comparison is information only: it changes neither the status nor the verdict.
 """
-import base64, hashlib, json, os, re, shutil, subprocess, tempfile, time, uuid, zlib
+import base64, hashlib, hmac, json, os, re, shutil, subprocess, tempfile, time, uuid, zlib
 import codetask
 
 RUNNER_VERSION = "runner_code/1"
@@ -285,38 +285,175 @@ def isolation(runner=None, timeout=TIMEOUT_S):
             "timeout_s": timeout, "mounts": {"/work/repo": "ro", "/work/tests": "ro"}}
 
 
-# Runs all tests of the directories in argv, once. Three records go to the original stdout, everything the tests
-# print goes to /dev/null: START, LIST (all ids, before any test runs), RESULT. A test may leave things patched, so
-# whatever is needed while tests run is bound beforehand. Must not contain the container paths of the mounts.
+# The full tests are recorded by one process and run by another. RECORDER_CODE (python -I, never imports repository
+# code) names a random output key on the container's stdout, waits until that line is drained, and only then starts
+# PROBE_CODE as its child, with a pipe for records and another random key. It relays START, LIST, RESULT, each once and
+# in this order, only with a valid MAC, signed again with the output key. It is not dumpable, so code of the same uid
+# cannot reach its memory or descriptors. Neither code string may contain the container paths of the mounts.
+RECORDER_CODE = r'''
+import ctypes, fcntl, hashlib, hmac, os, select, signal, sys, termios, time
+
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def prctl(option, value):
+    if libc.prctl(option, *map(ctypes.c_ulong, (value, 0, 0, 0))):
+        raise OSError(ctypes.get_errno(), "prctl")
+
+
+def pending(fd):
+    return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+
+
+def mac(key, text):
+    return hashlib.blake2b(text, key=key, digest_size=32).hexdigest().encode()
+
+
+def write(fd, data):
+    while data:
+        data = data[os.write(fd, data):]
+
+
+prctl(4, 0)  # PR_SET_DUMPABLE
+key = os.urandom(32)
+write(1, b"WB_FULL_KEY %s\n" % key.hex().encode())
+while pending(1):  # code of the same uid could read undrained pipe data back through /proc/1/fd/1
+    time.sleep(0.001)
+data_r, data_w = os.pipe()
+key_r, key_w = os.pipe()
+probe_key = os.urandom(32)
+env = dict(os.environ)
+path = env.pop("PYTHONPATH", None)  # the probe adds it itself, after it has read its key
+if sys.flags.utf8_mode:  # C locale, for which this interpreter has set LC_CTYPE: the probe is to start as it did
+    env.pop("LC_CTYPE", None)
+# no -I, -S or -E here: children of the tests would get them too
+argv = [sys.executable, "-c", sys.argv[1], str(key_r), str(data_w), "" if path is None else "=" + path, *sys.argv[2:]]
+parent = os.getpid()
+child = os.fork()
+if not child:
+    try:
+        prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG: no probe survives a client killed on timeout
+        if os.getppid() == parent:  # else the recorder died before that
+            os.setpgid(0, 0)  # as under docker's init: a test that signals its group does not reach the recorder
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
+            os.set_inheritable(key_r, True)
+            os.set_inheritable(data_w, True)
+            os.execve(sys.executable, argv, env)
+    finally:
+        os._exit(127)
+os.close(key_r)
+os.close(data_w)
+write(key_w, probe_key)
+os.close(key_w)
+expected, buf, overlong = [b"START", b"LIST", b"RESULT"], bytearray(), False
+
+
+def take(line):
+    parts = line.split(b" ")
+    if len(parts) == 3 and expected and parts[0] == expected[0]:
+        text = parts[0] + b" " + parts[1]
+        if hmac.compare_digest(parts[2], mac(probe_key, text)):
+            del expected[0]
+            write(1, b"\nWB_FULL_%s %s\n" % (text, mac(key, text)))
+
+
+def feed(chunk):
+    global overlong
+    *lines, rest = chunk.split(b"\n")
+    for line in lines:
+        if not overlong:
+            take(bytes(buf + line))
+        buf.clear()
+        overlong = False
+    if not overlong:
+        buf.extend(rest)
+    if len(buf) > 1 << 20:  # no record is that long
+        buf.clear()
+        overlong = True
+
+
+eof = exited = False
+while not exited:  # until the probe has gone, not until EOF: processes it left behind may hold the pipe
+    try:
+        while pid := os.waitpid(-1, os.WNOHANG)[0]:
+            exited |= pid == child
+    except ChildProcessError:
+        pass
+    if exited:
+        break
+    if eof:
+        time.sleep(0.01)
+    elif select.select([data_r], [], [], 0.01)[0]:
+        chunk = os.read(data_r, 65536)
+        eof = not chunk
+        feed(chunk)
+left = pending(data_r)  # what is there now: a process left behind may go on writing
+while left > 0 and (chunk := os.read(data_r, min(left, 65536))):
+    left -= len(chunk)
+    feed(chunk)
+'''
+
+# Runs all tests of the directories in argv, once. Three records go to the recorder's pipe, everything the tests print
+# goes to /dev/null: START, LIST (all ids, before any test runs), RESULT. A test may leave things patched, so whatever
+# is needed while tests run is bound beforehand. Repository code that alters the test framework, or reads the key from
+# this process's memory, is not prevented.
 PROBE_CODE = r'''
+import sys, posix  # builtin: nothing of the repository can stand in for them
+
+# The key is read and its pipe closed before any repository code runs. PYTHONPATH was held back until now, or a
+# sitecustomize.py, or a module that shadows the standard library, would run first and could read the key.
+key_fd, DATA = int(sys.argv[1]), int(sys.argv[2])
+KEY = b""
+while part := posix.read(key_fd, 64):
+    KEY += part
+posix.close(key_fd)
+posix.set_inheritable(DATA, False)
+pythonpath, DIRS = sys.argv[3], sys.argv[4:]
+del sys.argv[1:]
+
+import os, site  # both loaded at startup
+from _frozen_importlib_external import PathFinder
+
+# What emit and exit need is bound now, from the standard library alone ('' is the repository), and the modules are
+# forgotten again, so that later imports find what they would have found.
+first, loaded = sys.path.pop(0), set(sys.modules)
+import base64, hashlib, json, zlib
+
+getpid, write, leave, dumps = posix.getpid, posix.write, posix._exit, json.dumps
+b64encode, compress, blake2b = base64.b64encode, zlib.compress, hashlib.blake2b
+for name in set(sys.modules) - loaded:
+    del sys.modules[name]
+sys.path.insert(0, first)
+
+if pythonpath:  # make this a start with PYTHONPATH
+    os.environ["PYTHONPATH"] = pythonpath[1:]
+if pythonpath[1:]:
+    entries = [os.path.abspath(p) for p in pythonpath[1:].split(os.pathsep)]
+    sys.path[1:] = dict.fromkeys([*entries, *sys.path[1:]])  # after '', without duplicates, as site leaves it
+    for name, enabled in (("sitecustomize", True), ("usercustomize", site.ENABLE_USER_SITE)):
+        if enabled and PathFinder.find_spec(name, entries):
+            sys.modules.pop(name, None)  # the repository's comes before one found at startup
+            getattr(site, "exec" + name)()
+
 import ast, base64, hashlib, json, os, re, sys, tempfile, unittest, warnings, zlib
 from unittest.util import strclass
 
-if os.getpid() == 1:  # nobody else reaps orphans in the container, and zombies count towards its pids limit
-    try:
-        child = os.fork()
-    except OSError:
-        child = 0  # go on without a reaper
-    if child:
-        os.closerange(0, 3)
-        pid = 0
-        while pid != child:
-            pid, status = os.wait()
-        status = os.waitstatus_to_exitcode(status)
-        os._exit(status if status >= 0 else 128 - status)
-
-getpid, write, leave, sha256, dumps = os.getpid, os.write, os._exit, hashlib.sha256, json.dumps
-PID, OUT, DIRS = getpid(), os.dup(1), sys.argv[1:]
-del sys.argv[1:]
-null = os.open(os.devnull, os.O_WRONLY)
-os.dup2(null, 1)
-os.dup2(null, 2)
+sha256 = hashlib.sha256
+PID, sent = getpid(), 0
 
 
 def emit(tag, value):
-    data = f"\nWB_FULL_{tag} ".encode() + base64.b64encode(zlib.compress(dumps(value).encode())) + b"\n"
-    while data and getpid() == PID:  # a forked child that comes back here stays silent
-        data = data[write(OUT, data):]
+    global sent
+    data = b64encode(compress(dumps(value).encode()))
+    sent += len(data)
+    if sent > 1000000:  # the host keeps 1 MiB of output: say that there is no result rather than send a cut one
+        data = b"-"
+    text = tag.encode() + b" " + data
+    line = b"\n" + text + b" " + blake2b(text, key=KEY, digest_size=32).hexdigest().encode() + b"\n"
+    while line and getpid() == PID:  # a forked child that comes back here stays silent
+        line = line[write(DATA, line):]
 
 
 # what may stand before a word: also an escaped newline, as in the repr of some output
@@ -517,7 +654,8 @@ try:
 finally:
     leave(code)  # not sys.exit: a thread left behind by a test must not keep the process alive
 '''
-_RECORD = re.compile(rb"^WB_FULL_(START|LIST|RESULT) ([A-Za-z0-9+/=]+)$", re.M)
+_KEY = re.compile(rb"^WB_FULL_KEY ([0-9a-f]{64})$", re.M)
+_RECORD = re.compile(rb"^WB_FULL_(START|LIST|RESULT) ([A-Za-z0-9+/=-]+) ([0-9a-f]{64})$", re.M)
 
 
 def _unpack(data):
@@ -528,17 +666,32 @@ def _unpack(data):
     return json.loads(text)
 
 
+def _records(out):
+    """{tag: value} of the records signed with the one key the output names; ValueError if there is no such reading."""
+    keys = _KEY.findall(out)
+    if len(keys) != 1:
+        raise ValueError("not exactly one key")
+    key, records = bytes.fromhex(keys[0].decode()), {}
+    for tag, data, mac in _RECORD.findall(out):
+        want = hashlib.blake2b(tag + b" " + data, key=key, digest_size=32).hexdigest().encode()
+        if hmac.compare_digest(mac, want):
+            if tag.decode() in records:
+                raise ValueError("record repeated")
+            records[tag.decode()] = _unpack(data)
+    return records
+
+
 def _probe(repo_dir, tests_dir, timeout, runner):
     """Run the repository's own tests once: (listing, result), or the reason (a str) why there is no result."""
     dirs = ["/work/repo" if d == "." else f"/work/repo/{d}" for d in settings(runner)["python_path"]]
     name = f"wb-full-{uuid.uuid4().hex[:12]}"
     try:
+        command = ["python", "-I", "-B", "-c", RECORDER_CODE, PROBE_CODE, *dirs]
         out, _, timed_out, _ = run_container(
-            docker_argv(name, repo_dir, tests_dir, command=["python", "-c", PROBE_CODE, *dirs], runner=runner),
-            name, timeout)
+            docker_argv(name, repo_dir, tests_dir, command=command, runner=runner), name, timeout)
         if timed_out:
             return "timeout"
-        records = {tag.decode(): _unpack(data) for tag, data in _RECORD.findall(out)}
+        records = _records(out)
         if "START" not in records:
             return "no_results"
         if "LIST" in records and records["LIST"]["lost"]:

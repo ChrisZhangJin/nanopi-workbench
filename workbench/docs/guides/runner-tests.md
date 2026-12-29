@@ -32,9 +32,21 @@ Save a result of the runner's full tests as JSON (the `full_tests` object, or th
 python3 runner_tests_check.py --doc docs/guides/runner-tests.md --results FILE
 ```
 
-Exit 0: the table is exactly the tests whose candidate outcome is not a pass, and there is no candidate fixture error.
-Exit 1: one line per difference (`undocumented`, `passed`, `unknown`, `fixture`). Exit 2: a file is unreadable, the
-results are invalid or incomplete, or the table is malformed.
+Exit 0: every listed test is skipped on the candidate, every other test passes, and there is no candidate fixture error.
+Exit 1: one line per difference (`undocumented`, `passed`, `unknown`, `not_skipped`, `fixture`). A listed test that
+passes is `passed`. A listed test with any other outcome than a skip (failed, error, not run, unexpected success,
+expected failure, or `-` because the candidate deleted it) is `not_skipped`. `unknown` means that the id is in the
+results of neither side. Exit 2: a file is unreadable, the results are invalid or incomplete, or the table is malformed.
+
+## Forged results
+
+The full tests are recorded by a process separate from the one that imports and runs repository code. It accepts only
+authenticated records, so text that repository code writes to stdout, stderr or other descriptors is not taken as a
+result; a test process that leaves early gives an incomplete object.
+
+Repository code that alters the test framework, or reads the keys from memory, inside the test process is not prevented.
+So a complete comparison without regression is information, not proof. Samples of written forgeries are kept in
+`testdata/forged_full_tests/`.
 
 ## The test-only docker substitute
 

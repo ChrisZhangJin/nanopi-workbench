@@ -269,7 +269,8 @@ def setup(args):
         server = subprocess.Popen([sys.executable, "-B", SERVER, os.path.join(root, "ledger.sqlite"), str(args.port), args.host],
                                   stdout=subprocess.PIPE, stderr=open(os.path.join(root, "server.log"), "w"),
                                   text=True, cwd=HERE, start_new_session=True,
-                                  env={**os.environ, "WB_ADMIN_TOKEN": admin,
+                                  env={**{k: v for k, v in os.environ.items() if k != "WB_DOCKER"},
+                                       "WB_ADMIN_TOKEN": admin,
                                        **({"WB_DELEGATION": delegation}
                                           if delegation or "WB_DELEGATION" in os.environ else {})})
         port = server.stdout.readline().strip()

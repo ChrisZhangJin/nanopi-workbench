@@ -3,8 +3,10 @@
 
     python3 runner_tests_check.py --doc docs/guides/runner-tests.md --results FILE
 
-Exit 0: the documented ids are exactly the ids whose candidate outcome is not P, and there is no candidate fixture
-error. Exit 1: one finding per line. Exit 2: unusable input. Reads two files; runs nothing.
+Exit 0: every listed id is skipped (S) on the candidate, every other id passes (P), and there is no candidate fixture
+error. A listed id with P is `passed`, one absent from the results of both sides `unknown`, one with any other
+letter (F, E, N, U, X, or - for a deleted test) `not_skipped`. Exit 1: one finding per line.
+Exit 2: unusable input. Reads two files; runs nothing.
 """
 import argparse, json, re, sys
 import fulltests
@@ -75,6 +77,7 @@ def main(argv=None):
     groups = (("undocumented", {i for i, letter in letters.items() if letter != "P"} - listed),
               ("passed", {i for i in listed if letters.get(i) == "P"}),
               ("unknown", listed - set(letters)),
+              ("not_skipped", {i for i in listed if letters.get(i, "S") not in ("S", "P")}),
               ("fixture", fixtures))
     found = [f"{kind}: {line(name)}" for kind, names in groups for name in sorted(names)]
     for finding in found:

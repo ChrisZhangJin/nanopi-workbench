@@ -251,7 +251,7 @@ Setup writes `<root>/env/delegate.env` and `senator.env` (mode 600) and starts `
 - **`senate.py` is not restarted** when it ends; the review waits until you start it again with `<root>/env/senator.env` ([how](docs/guides/resident-ev.md#9-monitored-delegation)) or decide yourself.
 - **After a delegate's decision** `resident_loop.py` merges and starts nothing and prints `delegate_decided`, unless you run it with `--allow-delegate` (off by default), which lets the delegate's adoption or approval count like yours; else run `handoff_round.py` or `land.py` yourself.
 - **Same system user:** the API permissions do not stop a process of the same system user, including a delegate on the host, from editing the table or the ledger. Isolate it in a container or under another system user.
-- **Deferred:** full delegation (requesting draft changes, defer/resume; the delegate itself neither merges nor starts); other matters that bills reserve for the user; a trial with real-model senators (yours to do on the host after landing); candidate code can forge the full-tests comparison.
+- **Deferred:** full delegation (requesting draft changes, defer/resume; the delegate itself neither merges nor starts); other matters that bills reserve for the user; a trial with real-model senators (yours to do on the host after landing); candidate code that alters the test framework or reads the recorder's keys inside the test process can still forge the full-tests comparison ([forged results](docs/guides/runner-tests.md#forged-results)).
 - **User only, no interface for the delegate:** the constitution, signing bills, pushing, deleting data, changing the table.
 
 ## Experience hand-off between runs
